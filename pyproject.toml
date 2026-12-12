@@ -1,0 +1,86 @@
+[build-system]
+requires = ["hatchling>=1.24.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "wirepack"
+version = "0.1.0"
+description = "Zero-dependency GenAI wire compaction, deterministic output re-hydration, and prompt-cache architecture for structured APIs."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+authors = [
+    { name = "wirepack contributors" },
+]
+keywords = [
+    "llm",
+    "genai",
+    "prompt-caching",
+    "token-optimization",
+    "odata",
+    "capm",
+    "structured-output",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.optional-dependencies]
+openai = ["openai>=1.0"]
+httpx = ["httpx>=0.25"]
+sap = ["sap-ai-sdk-gen>=1.0"]
+all = [
+    "openai>=1.0",
+    "httpx>=0.25",
+    "sap-ai-sdk-gen>=1.0",
+]
+
+[project.scripts]
+wirepack = "wirepack.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/h3lium4u/Gen-Ai"
+Repository = "https://github.com/h3lium4u/Gen-Ai"
+Issues = "https://github.com/h3lium4u/Gen-Ai/issues"
+
+[dependency-groups]
+dev = [
+    "build>=1.2",
+    "hypothesis>=6.100",
+    "mypy>=1.10",
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+    "ruff>=0.5",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/wirepack"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+warn_unused_configs = true
+disallow_any_generics = true
+no_implicit_reexport = true

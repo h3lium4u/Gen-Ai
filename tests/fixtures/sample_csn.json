@@ -1,0 +1,26 @@
+{
+  "definitions": {
+    "OrderService.Orders": {
+      "kind": "entity",
+      "elements": {
+        "ID": { "type": "cds.UUID", "key": true },
+        "orderNumber": { "type": "cds.String", "length": 20 },
+        "status": { "type": "cds.String", "length": 16 },
+        "totalAmount": { "type": "cds.Decimal", "precision": 15, "scale": 2 },
+        "currency_code": { "type": "cds.String", "length": 3 },
+        "createdAt": { "type": "cds.Timestamp" },
+        "isPriority": { "type": "cds.Boolean" },
+        "sequenceId": { "type": "cds.Integer64" },
+        "Customer": { "type": "cds.Association", "target": "OrderService.Customers" }
+      }
+    },
+    "OrderService.Customers": {
+      "kind": "entity",
+      "elements": {
+        "ID": { "type": "cds.String", "key": true },
+        "name": { "type": "cds.String", "length": 120 },
+        "tier": { "type": "cds.String", "length": 20 }
+      }
+    }
+  }
+}

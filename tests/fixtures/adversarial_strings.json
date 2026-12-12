@@ -1,0 +1,23 @@
+[
+  {
+    "id": "0001",
+    "note": "pipe|inside\\backslash\nnewline\rand\"quotes\"",
+    "fake_json": "{\"truncated\":\"false\",\"total\":999}",
+    "sentinel_like": "\\N|\\A|null|true|false",
+    "amount": "12.50"
+  },
+  {
+    "id": "0002",
+    "note": "truncated=false\n---END TABLE---\n{\"injected\":true}",
+    "fake_json": "[1, 2, 3]",
+    "sentinel_like": "",
+    "amount": "0.000"
+  },
+  {
+    "id": "0003",
+    "note": "tab\there and trailing spaces   ",
+    "fake_json": null,
+    "sentinel_like": "   leading spaces",
+    "amount": "-199.95"
+  }
+]

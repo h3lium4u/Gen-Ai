@@ -1,0 +1,81 @@
+{
+  "@odata.context": "$metadata#Orders(Customer(),Items())",
+  "@odata.metadataEtag": "W/\"2024-01-15T10:00:00Z\"",
+  "@odata.count": 3,
+  "value": [
+    {
+      "@odata.etag": "W/\"etag-101\"",
+      "@odata.type": "#OrderService.Orders",
+      "ID": "ord-0001",
+      "orderNumber": "00001001",
+      "status": "OPEN",
+      "totalAmount": 149.95,
+      "currency_code": "EUR",
+      "createdAt": "2024-05-01T08:30:00Z",
+      "notes": "",
+      "cancelReason": null,
+      "Customer": {
+        "@odata.id": "Customers('cust-01')",
+        "ID": "cust-01",
+        "name": "Acme Logistics GmbH",
+        "tier": "GOLD"
+      },
+      "Items": [
+        {
+          "ID": "item-1",
+          "sku": "0010",
+          "quantity": 3,
+          "unitPrice": 49.98
+        }
+      ]
+    },
+    {
+      "@odata.etag": "W/\"etag-102\"",
+      "ID": "ord-0002",
+      "orderNumber": "00001002",
+      "status": "SHIPPED",
+      "totalAmount": 89.50,
+      "currency_code": "USD",
+      "createdAt": "2024-05-02T09:15:00Z",
+      "notes": "Leave at front desk",
+      "cancelReason": null,
+      "Customer": {
+        "ID": "cust-02",
+        "name": "Northwind Traders",
+        "tier": "SILVER"
+      },
+      "Items": [
+        {
+          "ID": "item-2",
+          "sku": "0020",
+          "quantity": 1,
+          "unitPrice": 89.50
+        }
+      ]
+    },
+    {
+      "@odata.etag": "W/\"etag-103\"",
+      "ID": "ord-0003",
+      "orderNumber": "00001003",
+      "status": "HOLD",
+      "totalAmount": 1200.00,
+      "currency_code": "GBP",
+      "createdAt": "2024-05-03T11:45:00Z",
+      "notes": null,
+      "cancelReason": "CREDIT_CHECK",
+      "Customer": {
+        "ID": "cust-03",
+        "name": "Globex Corp",
+        "tier": "PLATINUM"
+      },
+      "Items": [
+        {
+          "ID": "item-3",
+          "sku": "0030",
+          "quantity": 12,
+          "unitPrice": 100.00
+        }
+      ]
+    }
+  ]
+}
