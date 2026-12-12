@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+from wirepack.adapters.gemini import (
+    extract_text as extract_gemini_text,
+)
+from wirepack.adapters.gemini import (
+    extract_usage as extract_gemini_usage,
+)
 from wirepack.adapters.odata import (
     csn_to_focus_fields,
     extract_odata_envelope,
@@ -18,6 +24,8 @@ from wirepack.adapters.sap_ai_core import to_sap_messages
 __all__ = [
     "build_chat_kwargs",
     "csn_to_focus_fields",
+    "extract_gemini_text",
+    "extract_gemini_usage",
     "extract_odata_envelope",
     "extract_openai_text",
     "extract_openai_usage",

@@ -72,6 +72,7 @@ class RunReport:
     prefix_hash: str | None = None
     static_prefix_ratio: float | None = None
     cache_warnings: list[CacheLintWarning] = field(default_factory=list)
+    unrecognized_usage_calls: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize RunReport to a JSON-friendly dictionary."""

@@ -57,6 +57,7 @@ class SuiteResult:
     wire_live_total_tokens: int | None = None
     wire_live_cached_tokens: int | None = None
     wire_live_wall_ms: float | None = None
+    wire_live_note: str | None = None
 
 
 @dataclass(frozen=True)
@@ -276,6 +277,23 @@ def _deep_match_count(expected: Any, actual: Any) -> tuple[int, int]:
     return (1 if is_eq else 0), 1
 
 
+def _build_single_dict_22col_payload() -> dict[str, Any]:
+    rec: dict[str, Any] = {
+        f"EnterpriseLongFieldName_{i:02d}": f"val_{i}" for i in range(1, 21)
+    }
+    rec["SalesOrder"] = "0000012345"
+    rec["OverallSDProcessStatus"] = "B"
+    return rec
+
+
+def _extract_finish_reason(raw_resp: dict[str, Any]) -> str | None:
+    choices = raw_resp.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        fr = choices[0].get("finish_reason")
+        return str(fr) if fr is not None else None
+    return None
+
+
 def _call_live_openai(
     url: str,
     model: str,
@@ -285,7 +303,7 @@ def _call_live_openai(
     reasoning_effort: str | None = None,
     max_tokens: int | None = None,
     max_retries: int = 8,
-) -> tuple[str, int, int, int, int | None, float]:
+) -> tuple[str, int, int, int, int | None, float, str | None]:
     endpoint = url.rstrip("/") + "/chat/completions"
     payload: dict[str, Any] = {
         "model": model,
@@ -314,6 +332,7 @@ def _call_live_openai(
             wall_ms = (time.perf_counter() - t0) * 1000.0
             text = extract_text(raw_resp)
             usage = extract_usage(raw_resp)
+            finish_reason = _extract_finish_reason(raw_resp)
             return (
                 text,
                 usage.prompt_tokens,
@@ -321,6 +340,7 @@ def _call_live_openai(
                 usage.total_tokens,
                 usage.cached_tokens,
                 wall_ms,
+                finish_reason,
             )
         except urllib.error.HTTPError as exc:
             last_err = exc
@@ -361,7 +381,7 @@ def run_benchmark_suites(
         "Update the requested order status deterministically and return JSON only."
     )
 
-    suites: list[tuple[str, Any, list[str] | None, str, dict[str, dict[str, Any]]]] = [
+    suites: list[tuple[str, Any, list[str] | None, str, dict[str, Any], bool]] = [
         (
             "OData V2 80-Col (Zero-Config)",
             _build_odata_v2_80col_payload(),
@@ -371,6 +391,7 @@ def run_benchmark_suites(
                 "0000012341": {"OverallSDProcessStatus": "C"},
                 "0000012342": {"OverallSDProcessStatus": "C"},
             },
+            False,
         ),
         (
             "OData V2 80-Col (Focus + Carry-Through)",
@@ -381,6 +402,7 @@ def run_benchmark_suites(
                 "0000012341": {"OverallSDProcessStatus": "C"},
                 "0000012342": {"OverallSDProcessStatus": "C"},
             },
+            False,
         ),
         (
             "CAP OData V4 ($expand)",
@@ -391,6 +413,7 @@ def run_benchmark_suites(
                 "ord-0001": {"status": "APPROVED"},
                 "ord-0002": {"status": "APPROVED"},
             },
+            False,
         ),
         (
             "Generic REST Order List",
@@ -401,11 +424,20 @@ def run_benchmark_suites(
                 "00000991": {"status": "APPROVED"},
                 "00000992": {"status": "REVIEW"},
             },
+            False,
+        ),
+        (
+            "Single-Dict Delta (Plain vs Wirepack)",
+            _build_single_dict_22col_payload(),
+            None,
+            "SalesOrder",
+            {"OverallSDProcessStatus": "C"},
+            True,
         ),
     ]
 
     results: list[SuiteResult] = []
-    for name, raw_payload, focus_fields, id_field, delta_updates in suites:
+    for name, raw_payload, focus_fields, id_field, delta_updates, plain_delta_raw in suites:
         raw_json_str = serialize_json(raw_payload)
         cleaned_full, _ = strip_wire_clutter(raw_payload)
 
@@ -415,8 +447,12 @@ def run_benchmark_suites(
                 rec_id = str(rec.get(id_field, ""))
                 if rec_id in delta_updates:
                     rec.update(delta_updates[rec_id])
-        raw_out_str = serialize_json(expected_full)
-        expected_typed = parse_json(raw_out_str)
+        elif isinstance(expected_full, dict):
+            expected_full.update(delta_updates)
+        raw_out_str = serialize_json(
+            delta_updates if plain_delta_raw else expected_full
+        )
+        expected_typed = parse_json(serialize_json(expected_full))
 
         # Optional Raw JSON Baseline Live Call
         raw_p_tok: int | None = None
@@ -427,18 +463,22 @@ def run_benchmark_suites(
         raw_note: str | None = None
 
         if live_openai_url and model:
+            if plain_delta_raw:
+                raw_sys = (
+                    "You are an enterprise API automation assistant. "
+                    "Return ONLY a flat JSON object with ONLY the modified field(s)."
+                )
+            else:
+                raw_sys = (
+                    "You are an enterprise API automation assistant. "
+                    "Given the raw API JSON payload, return ONLY the complete updated JSON "
+                    "array of business records preserving every business field, exact "
+                    "string/number formatting, leading zeros, and nulls "
+                    "(omit protocol clutter keys like __metadata, __deferred, "
+                    "@odata.*, _links)."
+                )
             raw_messages = [
-                {
-                    "role": "system",
-                    "content": (
-                        "You are an enterprise API automation assistant. "
-                        "Given the raw API JSON payload, return ONLY the complete updated JSON "
-                        "array of business records preserving every business field, exact "
-                        "string/number formatting, leading zeros, and nulls "
-                        "(omit protocol clutter keys like __metadata, __deferred, "
-                        "@odata.*, _links)."
-                    ),
-                },
+                {"role": "system", "content": raw_sys},
                 {
                     "role": "user",
                     "content": (
@@ -447,6 +487,7 @@ def run_benchmark_suites(
                 },
             ]
             try:
+                raw_fr: str | None = None
                 try:
                     (
                         raw_llm_text,
@@ -455,6 +496,7 @@ def run_benchmark_suites(
                         raw_t_tok,
                         _,
                         raw_wall,
+                        raw_fr,
                     ) = _call_live_openai(
                         live_openai_url,
                         model,
@@ -471,6 +513,7 @@ def run_benchmark_suites(
                             raw_t_tok,
                             _,
                             raw_wall,
+                            raw_fr,
                         ) = _call_live_openai(
                             live_openai_url,
                             model,
@@ -483,10 +526,19 @@ def run_benchmark_suites(
                         raise
                 raw_parsed = _parse_raw_llm_json(raw_llm_text)
                 if raw_parsed is not None:
-                    m_raw, t_raw = _deep_match_count(expected_typed, raw_parsed)
+                    if plain_delta_raw and isinstance(raw_parsed, dict) and isinstance(
+                        cleaned_full, dict
+                    ):
+                        patched_raw = copy.deepcopy(cleaned_full)
+                        patched_raw.update(raw_parsed)
+                        m_raw, t_raw = _deep_match_count(expected_typed, patched_raw)
+                    else:
+                        m_raw, t_raw = _deep_match_count(expected_typed, raw_parsed)
                     raw_acc = round((m_raw / t_raw * 100.0) if t_raw > 0 else 100.0, 1)
                 else:
                     raw_acc = 0.0
+                    if raw_fr in ("length", "MAX_TOKENS"):
+                        raw_note = "Truncated (max_tokens)"
             except RuntimeError as exc:
                 raw_note = "Limit (OTPM/TPM)" if "429" in str(exc) else "HTTP Error"
 
@@ -496,6 +548,7 @@ def run_benchmark_suites(
                 raw_payload,
                 focus_fields=focus_fields,
                 id_field=id_field,
+                output_mode="delta",
             )
             instr = build_output_instruction(
                 wirepack.OutputKeyMap(
@@ -505,6 +558,7 @@ def run_benchmark_suites(
                 ),
                 mode="delta",
                 id_field=id_field,
+                target_shape=shaped.payload_shape,
             )
             prompt = run.build_prompt(
                 static_blocks=[system_prompt, instr],
@@ -514,12 +568,16 @@ def run_benchmark_suites(
                         "data": shaped.payload,
                     }
                 ],
+                shaped=shaped,
             )
 
-            compact_delta = {
-                rec_id: compact_keys(patch, shaped.key_map)
-                for rec_id, patch in delta_updates.items()
-            }
+            if isinstance(cleaned_full, dict):
+                compact_delta: Any = compact_keys(delta_updates, shaped.key_map)
+            else:
+                compact_delta = {
+                    rec_id: compact_keys(patch, shaped.key_map)
+                    for rec_id, patch in delta_updates.items()
+                }
             simulated_out_str = serialize_json(compact_delta)
 
             wire_p_tok: int | None = None
@@ -527,6 +585,8 @@ def run_benchmark_suites(
             wire_t_tok: int | None = None
             wire_cached: int | None = None
             wire_wall: float | None = None
+            wire_note: str | None = None
+            wire_fr: str | None = None
 
             if live_openai_url and model:
                 (
@@ -536,13 +596,14 @@ def run_benchmark_suites(
                     wire_t_tok,
                     wire_cached,
                     wire_wall,
+                    wire_fr,
                 ) = _call_live_openai(
                     live_openai_url,
                     model,
                     api_key,
                     build_chat_kwargs(prompt, model=model)["messages"],
                     reasoning_effort=reasoning_effort,
-                    max_tokens=512,
+                    max_tokens=2048,
                 )
             else:
                 llm_out_str = simulated_out_str
@@ -552,6 +613,8 @@ def run_benchmark_suites(
 
         matched, total = _deep_match_count(expected_typed, rehydrated)
         accuracy = (matched / total * 100.0) if total > 0 else 100.0
+        if wire_fr in ("length", "MAX_TOKENS") and accuracy < 100.0:
+            wire_note = "Truncated (max_tokens)"
 
         wire_in_str = (
             shaped.payload if isinstance(shaped.payload, str) else serialize_json(shaped.payload)
@@ -582,6 +645,7 @@ def run_benchmark_suites(
                 wire_live_total_tokens=wire_t_tok,
                 wire_live_cached_tokens=wire_cached,
                 wire_live_wall_ms=round(wire_wall, 1) if wire_wall is not None else None,
+                wire_live_note=wire_note,
             )
         )
     return results
@@ -654,7 +718,7 @@ def run_prompt_cache_benchmark(
         hit_pct: float | None = None
         wall_ms: float | None = None
         if live_openai_url and model:
-            _, live_p, _, _, live_c, wall_ms = _call_live_openai(
+            _, live_p, _, _, live_c, wall_ms, _ = _call_live_openai(
                 live_openai_url,
                 model,
                 api_key,
@@ -693,7 +757,7 @@ def run_prompt_cache_benchmark(
         hit_pct = None
         wall_ms = None
         if live_openai_url and model:
-            _, live_p, _, _, live_c, wall_ms = _call_live_openai(
+            _, live_p, _, _, live_c, wall_ms, _ = _call_live_openai(
                 live_openai_url,
                 model,
                 api_key,
@@ -760,13 +824,14 @@ def format_benchmark_table(results: Sequence[SuiteResult]) -> str:
     ]
     for r in results:
         if r.raw_live_note is not None:
+            wire_acc_str = r.wire_live_note or f"{r.rehydrate_accuracy_pct:.1f}%"
             lines.append(
                 f"| {r.name} | `{r.shape_used}` | "
                 f"{r.raw_live_note} -> {r.wire_live_prompt_tokens} | "
                 f"{r.raw_live_note} -> {r.wire_live_completion_tokens} | "
                 f"{r.raw_live_note} -> {r.wire_live_total_tokens} | "
                 f"- -> {r.wire_live_wall_ms} | "
-                f"{r.raw_live_note} vs {r.rehydrate_accuracy_pct:.1f}% | "
+                f"{r.raw_live_note} vs {wire_acc_str} | "
                 f"{r.cpu_overhead_ms:.3f} |"
             )
             continue
@@ -774,13 +839,14 @@ def format_benchmark_table(results: Sequence[SuiteResult]) -> str:
         c_delta = _pct_delta(r.raw_live_completion_tokens, r.wire_live_completion_tokens)
         t_delta = _pct_delta(r.raw_live_total_tokens, r.wire_live_total_tokens)
         w_delta = _pct_delta(r.raw_live_wall_ms, r.wire_live_wall_ms)
+        wire_acc_str = r.wire_live_note or f"{r.rehydrate_accuracy_pct:.1f}%"
         lines.append(
             f"| {r.name} | `{r.shape_used}` | "
             f"{r.raw_live_prompt_tokens} -> {r.wire_live_prompt_tokens} ({p_delta}) | "
             f"{r.raw_live_completion_tokens} -> {r.wire_live_completion_tokens} ({c_delta}) | "
             f"{r.raw_live_total_tokens} -> {r.wire_live_total_tokens} ({t_delta}) | "
             f"{r.raw_live_wall_ms} -> {r.wire_live_wall_ms} ({w_delta}) | "
-            f"{r.raw_live_accuracy_pct}% vs {r.rehydrate_accuracy_pct:.1f}% | "
+            f"{r.raw_live_accuracy_pct}% vs {wire_acc_str} | "
             f"{r.cpu_overhead_ms:.3f} |"
         )
     return "\n".join(lines)

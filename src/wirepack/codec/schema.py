@@ -151,7 +151,7 @@ def inspect_shape(
 
 
 def _is_leading_zero_str(value: str) -> bool:
-    return len(value) > 1 and value[0] == "0" and value.isdigit()
+    return len(value) > 1 and value[0] == "0" and value.isascii() and value.isdigit()
 
 
 def _is_decimal_str(value: str) -> bool:
@@ -161,61 +161,110 @@ def _is_decimal_str(value: str) -> bool:
     if "." not in s:
         return False
     parts = s.split(".")
-    return len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit()
+    return (
+        len(parts) == 2
+        and parts[0].isascii()
+        and parts[0].isdigit()
+        and parts[1].isascii()
+        and parts[1].isdigit()
+    )
 
 
 def collect_field_contracts(data: Any) -> dict[str, FieldContract]:
     """Infer FieldContract per field key across an arbitrary nested payload."""
-    observed: dict[str, list[FieldContract]] = {}
+    observed: dict[str, list[tuple[FieldContract, int | None, int | None]]] = {}
+    active: set[int] = set()
 
     def _visit(node: Any) -> None:
         if isinstance(node, dict):
-            for k, v in node.items():
-                if isinstance(k, str):
-                    if v is None:
-                        contract = FieldContract(kind="null")
-                    elif isinstance(v, bool):
-                        contract = FieldContract(kind="bool")
-                    elif isinstance(v, int):
-                        contract = FieldContract(
-                            kind="int",
-                            int64_protected=abs(v) > INT64_JS_MAX,
-                        )
-                    elif isinstance(v, (Decimal, float)):
-                        contract = FieldContract(kind="dec")
-                    elif isinstance(v, str):
-                        lz = _is_leading_zero_str(v)
-                        if _is_decimal_str(v):
-                            contract = FieldContract(kind="dec_str", leading_zeros=lz)
+            obj_id = id(node)
+            if obj_id in active:
+                raise ValueError("Circular reference detected")
+            active.add(obj_id)
+            try:
+                for k, v in node.items():
+                    if isinstance(k, str):
+                        digit_width: int | None = None
+                        dec_scale: int | None = None
+                        if v is None:
+                            contract = FieldContract(kind="null")
+                        elif isinstance(v, bool):
+                            contract = FieldContract(kind="bool")
+                        elif isinstance(v, int):
+                            contract = FieldContract(
+                                kind="int",
+                                int64_protected=abs(v) > INT64_JS_MAX,
+                            )
+                        elif isinstance(v, (Decimal, float)):
+                            contract = FieldContract(kind="dec")
+                        elif isinstance(v, str):
+                            lz = _is_leading_zero_str(v)
+                            if _is_decimal_str(v):
+                                contract = FieldContract(kind="dec_str", leading_zeros=lz)
+                                frac = v.split(".", 1)[1]
+                                if frac:
+                                    dec_scale = len(frac)
+                            else:
+                                contract = FieldContract(kind="str", leading_zeros=lz)
+                                if v.isascii() and v.isdigit():
+                                    digit_width = len(v)
                         else:
-                            contract = FieldContract(kind="str", leading_zeros=lz)
-                    else:
-                        contract = FieldContract(kind="any")
-                    observed.setdefault(k, []).append(contract)
-                _visit(v)
+                            contract = FieldContract(kind="any")
+                        observed.setdefault(k, []).append((contract, digit_width, dec_scale))
+                    _visit(v)
+            finally:
+                active.remove(obj_id)
         elif isinstance(node, list):
-            for item in node:
-                _visit(item)
+            obj_id = id(node)
+            if obj_id in active:
+                raise ValueError("Circular reference detected")
+            active.add(obj_id)
+            try:
+                for item in node:
+                    _visit(item)
+            finally:
+                active.remove(obj_id)
 
     _visit(data)
 
     merged: dict[str, FieldContract] = {}
-    for key, contracts in observed.items():
-        non_null = [c for c in contracts if c.kind != "null"]
+    for key, entries in observed.items():
+        non_null = [(c, dw, ds) for c, dw, ds in entries if c.kind != "null"]
         if not non_null:
             merged[key] = FieldContract(kind="null")
             continue
-        kinds = {c.kind for c in non_null}
-        leading_zeros = any(c.leading_zeros for c in non_null)
-        int64_protected = any(c.int64_protected for c in non_null)
+        kinds = {c.kind for c, _, _ in non_null}
+        leading_zeros = any(c.leading_zeros for c, _, _ in non_null)
+        int64_protected = any(c.int64_protected for c, _, _ in non_null)
+
+        widths = [dw for _, dw, _ in non_null]
+        fixed_width: int | None = None
+        if leading_zeros and all(w is not None for w in widths):
+            distinct_w = {w for w in widths if w is not None}
+            if len(distinct_w) == 1:
+                fixed_width = next(iter(distinct_w))
+
+        scales = [ds for _, _, ds in non_null]
+        decimal_scale: int | None = None
+        if kinds == {"dec_str"} and all(s is not None and s > 0 for s in scales):
+            distinct_s = {s for s in scales if s is not None}
+            if len(distinct_s) == 1:
+                decimal_scale = next(iter(distinct_s))
+
         if len(kinds) == 1:
             merged[key] = FieldContract(
                 kind=next(iter(kinds)),
                 leading_zeros=leading_zeros,
                 int64_protected=int64_protected,
+                fixed_width=fixed_width,
+                decimal_scale=decimal_scale,
             )
         elif kinds <= {"str", "dec_str"}:
-            merged[key] = FieldContract(kind="str", leading_zeros=leading_zeros)
+            merged[key] = FieldContract(
+                kind="str",
+                leading_zeros=leading_zeros,
+                fixed_width=fixed_width,
+            )
         else:
             merged[key] = FieldContract(
                 kind="any",

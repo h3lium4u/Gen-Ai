@@ -79,6 +79,16 @@ Async parity is identical with `async with wirepack.AsyncRun(...) as run:`.
 
 ---
 
+## Key `v0.1.1` Controls & Adapters
+
+- **Identity & Nested Delta (`IdField`, `nested_id_fields`, `unknown_delta`):** Pass a single field (`id_field="SalesOrder"`) or composite tuple (`id_field=("SalesOrder", "SalesOrderItem")`). Patch multi-level nested lists safely via `nested_id_fields={"ToItems": "SalesOrderItem"}`; without it, lossy partial list replacements are blocked automatically. Delta mode **never deletes keys or rows by omission**—omit unchanged fields/items, pass explicit `null` to clear a scalar, and set `unknown_delta="drop" | "insert"` as needed.
+- **Re-Hydration Policies (`unknown_keys`, `missing_parked`):** Control hallucinated keys with `unknown_keys="aliases" | "drop" | "keep" | "raise"` (default `"aliases"` drops invented `k99`-style aliases while keeping real schema fields even if named `"k1"`), and control omitted Focus+Carry-Through rows with `missing_parked="reinsert" | "omit"`.
+- **Protocol Error Envelopes (`always_include_keys`):** Under `focus_fields`, non-empty error envelopes (`return`, `bapiret2`, `error`, `errors`, `warnings`, `messages`) remain visible by default while empty envelopes (`[]`, `{}`, `None`) stay parked for zero token cost.
+- **Shape Hints & Prefix Stability (`format_hint`, `hint_placement`):** `build_prompt(..., shaped=shaped, hint_placement="dynamic")` attaches concise `@table` hints in the dynamic suffix so `prefix_hash` stays stable across mixed `tabular` and `compact_json` payloads.
+- **Gemini Adapter (`wirepack.adapters.gemini`):** Includes `extract_usage` and `extract_text` alongside native `usageMetadata` coercion (`thoughtsTokenCount`, `cachedContentTokenCount`) inside `Run.record_usage()`.
+
+---
+
 ## Benchmark Results
 
 ### 1. Offline Deterministic Benchmark

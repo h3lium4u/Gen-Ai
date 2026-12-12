@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -7,6 +8,7 @@ TriState = Literal["true", "false", "unknown"]
 ShapeKind = Literal["tabular", "compact_json", "passthrough"]
 OutputMode = Literal["full", "delta"]
 ProviderKind = Literal["generic", "openai", "anthropic", "gemini"]
+IdField = str | Sequence[str]
 
 INT64_JS_MAX = 2**53 - 1
 DEFAULT_MAX_VERIFY_BYTES = 512 * 1024
@@ -78,6 +80,8 @@ class FieldContract:
     kind: Literal["str", "int", "dec_str", "dec", "bool", "null", "any"]
     leading_zeros: bool = False
     int64_protected: bool = False
+    fixed_width: int | None = None
+    decimal_scale: int | None = None
 
 
 @dataclass
@@ -103,8 +107,12 @@ class ShapedPayload:
     fallback_used: bool = False
     fallback_reason: str | None = None
     shadow: bool = False
-    id_field: str | None = None
+    id_field: IdField | None = None
     run_id: str | None = None
+    payload_shape: Literal["dict", "list", "other"] = "other"
+    format_hint: str | None = None
+    kept_envelopes: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

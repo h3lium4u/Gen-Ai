@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 
+from wirepack.codec._identity import index_rows, norm_id_fields
 from wirepack.codec.schema import (
     ColumnSpec,
     collect_field_contracts,
@@ -18,9 +19,18 @@ from wirepack.codec.schema import (
 from wirepack.types import (
     DEFAULT_MAX_VERIFY_BYTES,
     INT64_JS_MAX,
+    FieldContract,
+    IdField,
+    OutputMode,
     PaginationInfo,
     ShapedPayload,
+    ShapeKind,
     TriState,
+)
+
+TABLE_FORMAT_HINT = "@table: pipe rows, \\N=null, \\A=absent"
+_DEFAULT_ERROR_ENVELOPE_KEYS = frozenset(
+    {"return", "bapiret2", "error", "errors", "warnings", "messages"}
 )
 
 _ODATA_V2_DATE_RE = re.compile(r"^/Date\((-?\d+)([+-]\d{4})?\)/$")
@@ -141,48 +151,68 @@ def _is_deferred_stub(val: Any) -> bool:
     }
 
 
-def _strip_node(node: Any, *, keep_etag: bool) -> Any:
+def _strip_node(
+    node: Any,
+    *,
+    keep_etag: bool,
+    _seen: set[int] | None = None,
+) -> Any:
+    seen = _seen if _seen is not None else set()
     if isinstance(node, list):
-        return [_strip_node(item, keep_etag=keep_etag) for item in node]
+        obj_id = id(node)
+        if obj_id in seen:
+            raise ValueError("Circular reference detected")
+        seen.add(obj_id)
+        try:
+            return [_strip_node(item, keep_etag=keep_etag, _seen=seen) for item in node]
+        finally:
+            seen.remove(obj_id)
     if not isinstance(node, dict):
         return node
 
-    # Unwrap nested OData V2 expanded collection {"results": [...], ...}
-    if (
-        "results" in node
-        and isinstance(node["results"], list)
-        and set(node.keys()) <= {"results", "__count", "__next", "__metadata"}
-    ):
-        return _strip_node(node["results"], keep_etag=keep_etag)
-
-    cleaned: dict[str, Any] = {}
-    for k, v in node.items():
-        if not isinstance(k, str):
-            cleaned[k] = _strip_node(v, keep_etag=keep_etag)
-            continue
-        if k in _ODATA_V2_DROP_KEYS or k in _REST_DROP_KEYS or k in _ODATA_V4_DROP_KEYS:
-            continue
-        if k == "@odata.etag":
-            if not keep_etag:
-                continue
-        elif "@odata." in k and (
-            k.endswith(
-                (
-                    "@odata.navigationLink",
-                    "@odata.associationLink",
-                    "@odata.context",
-                    "@odata.type",
-                    "@odata.count",
-                    "@odata.nextLink",
-                )
-            )
-            or (k.endswith("@odata.etag") and not keep_etag)
+    obj_id = id(node)
+    if obj_id in seen:
+        raise ValueError("Circular reference detected")
+    seen.add(obj_id)
+    try:
+        # Unwrap nested OData V2 expanded collection {"results": [...], ...}
+        if (
+            "results" in node
+            and isinstance(node["results"], list)
+            and set(node.keys()) <= {"results", "__count", "__next", "__metadata"}
         ):
-            continue
-        if _is_deferred_stub(v):
-            continue
-        cleaned[k] = _strip_node(v, keep_etag=keep_etag)
-    return cleaned
+            return _strip_node(node["results"], keep_etag=keep_etag, _seen=seen)
+
+        cleaned: dict[str, Any] = {}
+        for k, v in node.items():
+            if not isinstance(k, str):
+                cleaned[k] = _strip_node(v, keep_etag=keep_etag, _seen=seen)
+                continue
+            if k in _ODATA_V2_DROP_KEYS or k in _REST_DROP_KEYS or k in _ODATA_V4_DROP_KEYS:
+                continue
+            if k == "@odata.etag":
+                if not keep_etag:
+                    continue
+            elif "@odata." in k and (
+                k.endswith(
+                    (
+                        "@odata.navigationLink",
+                        "@odata.associationLink",
+                        "@odata.context",
+                        "@odata.type",
+                        "@odata.count",
+                        "@odata.nextLink",
+                    )
+                )
+                or (k.endswith("@odata.etag") and not keep_etag)
+            ):
+                continue
+            if _is_deferred_stub(v):
+                continue
+            cleaned[k] = _strip_node(v, keep_etag=keep_etag, _seen=seen)
+        return cleaned
+    finally:
+        seen.remove(obj_id)
 
 
 def strip_wire_clutter(
@@ -197,6 +227,8 @@ def strip_wire_clutter(
     # OData V2 root envelope {"d": ...}
     if "d" in data and isinstance(data["d"], dict) and set(data.keys()) <= {"d"}:
         d_obj = data["d"]
+        if d_obj is data:
+            raise ValueError("Circular reference detected")
         if "results" in d_obj and isinstance(d_obj["results"], list):
             total = _parse_int_opt(d_obj.get("__count"))
             next_token = _as_str_opt(d_obj.get("__next"))
@@ -206,7 +238,7 @@ def strip_wire_clutter(
                 total=total,
                 next_token=next_token,
             )
-            return _strip_node(rows, keep_etag=keep_etag), pagination
+            return _strip_node(rows, keep_etag=keep_etag, _seen={id(data), id(d_obj)}), pagination
         # Single entity inside {"d": {...}}
         next_token = _as_str_opt(d_obj.get("__next"))
         total = _parse_int_opt(d_obj.get("__count"))
@@ -217,7 +249,7 @@ def strip_wire_clutter(
             total=total,
             next_token=next_token,
         )
-        return _strip_node(d_obj, keep_etag=keep_etag), pagination
+        return _strip_node(d_obj, keep_etag=keep_etag, _seen={id(data)}), pagination
 
     # OData V4 root envelope {"value": [...], "@odata.context": ...}
     if "value" in data and isinstance(data["value"], list):
@@ -233,7 +265,7 @@ def strip_wire_clutter(
                 total=total,
                 next_token=next_token,
             )
-            return _strip_node(rows, keep_etag=keep_etag), pagination
+            return _strip_node(rows, keep_etag=keep_etag, _seen={id(data)}), pagination
 
     # Generic REST pagination hints on root dict
     total = None
@@ -613,11 +645,21 @@ def _decode_compact_json_with_contracts(
     return decoded
 
 
+def _is_nonempty_envelope(val: Any) -> bool:
+    return val is not None and val != "" and val != [] and val != {}
+
+
 def shape_input(
     data: Any,
     *,
     focus_fields: Sequence[str] | None = None,
+    always_include_keys: Sequence[str] | None = None,
     output_schema: Any = None,
+    output_mode: OutputMode = "full",
+    editable_fields: Sequence[str] | None = None,
+    expected_changed_fields: int | None = None,
+    expected_calls: int = 1,
+    cached_read_factor: float = 1.0,
     shorten_output_keys: bool = True,
     keep_etag: bool = False,
     normalize_dates: bool = False,
@@ -626,7 +668,7 @@ def shape_input(
     min_table_rows: int = 3,
     max_verify_bytes: int = DEFAULT_MAX_VERIFY_BYTES,
     shadow: bool = False,
-    id_field: str | None = None,
+    id_field: IdField | None = None,
     run_id: str | None = None,
 ) -> ShapedPayload:
     """Inspect, clean, adaptively encode, and round-trip verify an API payload."""
@@ -681,40 +723,114 @@ def shape_input(
             run_id=run_id,
         )
 
-    cleaned, pagination = strip_wire_clutter(parsed_input, keep_etag=keep_etag)
-    contracts = collect_field_contracts(cleaned)
-
-    date_reverse_map: dict[str, str] = {}
-    working = (
-        _normalize_dates_tree(cleaned, date_reverse_map)
-        if normalize_dates
-        else copy.deepcopy(cleaned)
+    id_cols = norm_id_fields(id_field)
+    cleaned: Any = parsed_input
+    pagination = PaginationInfo()
+    contracts: dict[str, FieldContract] = {}
+    payload_shape: Any = (
+        "dict"
+        if isinstance(parsed_input, dict)
+        else ("list" if isinstance(parsed_input, list) else "other")
     )
-
+    warnings_list: list[str] = []
+    date_reverse_map: dict[str, str] = {}
     parked_fields: Any = None
     focus_tuple: tuple[str, ...] | None = None
-    if focus_fields is not None:
-        focus_tuple = tuple(focus_fields)
-        focused_data, parked_fields = _apply_focus(working, focus_fields)
-    else:
-        focused_data = working
-
-    analysis = inspect_shape(
-        focused_data,
-        max_table_cols=max_table_cols,
-        min_table_rows=min_table_rows,
-    )
-
-    encoded_text: str
-    chosen_shape = analysis.shape
+    kept_envelopes: list[str] = []
+    focused_data: Any = parsed_input
+    encoded_text: str = ""
+    chosen_shape: ShapeKind = "passthrough"
+    format_hint: str | None = None
     fallback_used = False
     fallback_reason: str | None = None
     verified = False
     verification_skipped = False
 
     try:
+        cleaned, pagination = strip_wire_clutter(parsed_input, keep_etag=keep_etag)
+        contracts = collect_field_contracts(cleaned)
+        payload_shape = (
+            "dict"
+            if isinstance(cleaned, dict)
+            else ("list" if isinstance(cleaned, list) else "other")
+        )
+
+        if id_cols is not None and isinstance(cleaned, list) and cleaned:
+            unique_idx, dup_keys = index_rows(cleaned, id_cols)
+            dict_count = sum(1 for item in cleaned if isinstance(item, dict))
+            if dup_keys or len(unique_idx) < dict_count:
+                warnings_list.append(
+                    f"ID_FIELD_NOT_UNIQUE: Base rows have duplicate or missing keys for {id_cols}"
+                )
+
+        working = (
+            _normalize_dates_tree(cleaned, date_reverse_map)
+            if normalize_dates
+            else copy.deepcopy(cleaned)
+        )
+
+        if focus_fields is not None:
+            effective_focus = list(focus_fields)
+            if id_cols is not None:
+                added_ids: list[str] = []
+                for col in id_cols:
+                    if col not in effective_focus:
+                        effective_focus.append(col)
+                        added_ids.append(col)
+                if added_ids:
+                    warnings_list.append(
+                        f"AUTO_INCLUDED_ID_FIELD: Added {added_ids} to focus_fields"
+                    )
+            env_allow = (
+                _DEFAULT_ERROR_ENVELOPE_KEYS
+                if always_include_keys is None
+                else {k.casefold() for k in always_include_keys}
+            )
+            if env_allow:
+                if isinstance(working, dict):
+                    for k, v in working.items():
+                        if (
+                            isinstance(k, str)
+                            and k.casefold() in env_allow
+                            and k not in effective_focus
+                            and _is_nonempty_envelope(v)
+                        ):
+                            effective_focus.append(k)
+                            kept_envelopes.append(k)
+                elif isinstance(working, list):
+                    for row in working:
+                        if not isinstance(row, dict):
+                            continue
+                        for k, v in row.items():
+                            if (
+                                isinstance(k, str)
+                                and k.casefold() in env_allow
+                                and k not in effective_focus
+                                and _is_nonempty_envelope(v)
+                            ):
+                                effective_focus.append(k)
+                                kept_envelopes.append(k)
+            focus_tuple = tuple(effective_focus)
+            focused_data, parked_fields = _apply_focus(working, effective_focus)
+        else:
+            focused_data = working
+
+        analysis = inspect_shape(
+            focused_data,
+            max_table_cols=max_table_cols,
+            min_table_rows=min_table_rows,
+        )
+        chosen_shape = analysis.shape
+
         if chosen_shape == "tabular":
-            encoded_text = encode_tabular(focused_data, analysis.columns)
+            table_text = encode_tabular(focused_data, analysis.columns)
+            json_text = serialize_json(focused_data, protect_int64=protect_int64)
+            if len(json_text) - len(table_text) > len(TABLE_FORMAT_HINT) + 16:
+                encoded_text = table_text
+                format_hint = TABLE_FORMAT_HINT
+            else:
+                chosen_shape = "compact_json"
+                encoded_text = json_text
         elif chosen_shape == "compact_json":
             encoded_text = serialize_json(focused_data, protect_int64=protect_int64)
         else:
@@ -741,11 +857,14 @@ def shape_input(
         fallback_used = True
         fallback_reason = f"{type(exc).__name__}: {exc}"
         chosen_shape = "passthrough"
-        encoded_text = (
-            raw_input_str
-            if raw_input_str is not None
-            else json.dumps(parsed_input, ensure_ascii=False, default=str)
-        )
+        format_hint = None
+        if raw_input_str is not None:
+            encoded_text = raw_input_str
+        else:
+            try:
+                encoded_text = json.dumps(parsed_input, ensure_ascii=False, default=str)
+            except Exception:
+                encoded_text = str(parsed_input)
         parked_fields = None
         focus_tuple = None
         date_reverse_map = {}
@@ -761,7 +880,15 @@ def shape_input(
 
         source_for_keys = output_schema if output_schema is not None else focused_data
         expected_rows = len(focused_data) if isinstance(focused_data, list) else 1
-        km = build_key_map(source_for_keys, expected_rows=expected_rows)
+        km = build_key_map(
+            source_for_keys,
+            expected_rows=expected_rows,
+            mode=output_mode,
+            editable_fields=editable_fields,
+            expected_changed_fields=expected_changed_fields,
+            expected_calls=expected_calls,
+            cached_read_factor=cached_read_factor,
+        )
         key_map = km.key_map
         reverse_key_map = km.reverse_key_map
         legend = km.legend
@@ -786,6 +913,10 @@ def shape_input(
         fallback_used=fallback_used,
         fallback_reason=fallback_reason,
         shadow=shadow,
-        id_field=id_field,
+        id_field=id_cols if id_cols is not None and len(id_cols) > 1 else id_field,
         run_id=run_id,
+        payload_shape=payload_shape,
+        format_hint=None if (shadow or fallback_used) else format_hint,
+        kept_envelopes=tuple(sorted(kept_envelopes)),
+        warnings=tuple(warnings_list),
     )

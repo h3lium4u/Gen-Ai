@@ -9,12 +9,17 @@ import json
 import threading
 import time
 import uuid
-from collections.abc import Callable, Sequence
-from typing import Any, TypeVar, cast
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any, Literal, TypeVar, cast
 
 from wirepack.cache.prefix import assemble_prompt
 from wirepack.codec.input import serialize_json
 from wirepack.codec.input import shape_input as _codec_shape_input
+from wirepack.codec.output import (
+    MissingParkedPolicy,
+    UnknownDeltaPolicy,
+    UnknownKeyPolicy,
+)
 from wirepack.codec.output import rehydrate_detailed as _codec_rehydrate_detailed
 from wirepack.metrics import (
     DedupSummary,
@@ -28,6 +33,7 @@ from wirepack.types import (
     BudgetExceededError,
     CacheLintWarning,
     DefaultCharTokenizer,
+    IdField,
     OutputMode,
     PromptResult,
     ProviderKind,
@@ -50,44 +56,119 @@ def _canonical_call_key(tool_name: str, args: tuple[Any, ...], kwargs: dict[str,
 
 
 def _get_field(obj: Any, key: str) -> Any:
-    if isinstance(obj, dict):
+    if isinstance(obj, Mapping):
         return obj.get(key)
     return getattr(obj, key, None)
 
 
-def _extract_cached_tokens(usage: Any) -> int | None:
-    top_cached = _get_field(usage, "cached_tokens")
-    if top_cached is not None:
-        return int(top_cached)
-    for details_key in ("prompt_tokens_details", "input_tokens_details"):
-        details = _get_field(usage, details_key)
-        if details is not None:
-            nested = _get_field(details, "cached_tokens")
-            if nested is not None:
-                return int(nested)
-    anthropic_cached = _get_field(usage, "cache_read_input_tokens")
-    if anthropic_cached is not None:
-        return int(anthropic_cached)
+def _as_int_nonbool(val: Any) -> int | None:
+    if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+        return val
     return None
 
 
-def _coerce_usage(usage: Any) -> UsageRecord:
+def _first_int_field(obj: Any, keys: tuple[str, ...]) -> tuple[int | None, str | None]:
+    for key in keys:
+        val = _as_int_nonbool(_get_field(obj, key))
+        if val is not None:
+            return val, key
+    return None, None
+
+
+def _unwrap_usage_node(usage: Any) -> Any:
+    cur = usage
+    for _ in range(2):
+        if cur is None or isinstance(cur, UsageRecord):
+            return cur
+        for wrapper_key in ("usageMetadata", "usage_metadata", "usage"):
+            inner = _get_field(cur, wrapper_key)
+            if inner is not None and (isinstance(inner, Mapping) or hasattr(inner, "__dict__")):
+                cur = inner
+                break
+        else:
+            break
+    return cur
+
+
+def _extract_cached_tokens(usage: Any) -> int | None:
+    top_cached = _as_int_nonbool(_get_field(usage, "cached_tokens"))
+    if top_cached is not None:
+        return top_cached
+    for details_key in ("prompt_tokens_details", "input_tokens_details"):
+        details = _get_field(usage, details_key)
+        if details is not None:
+            nested = _as_int_nonbool(_get_field(details, "cached_tokens"))
+            if nested is not None:
+                return nested
+    anthropic_cached = _as_int_nonbool(_get_field(usage, "cache_read_input_tokens"))
+    if anthropic_cached is not None:
+        return anthropic_cached
+    gemini_cached, _ = _first_int_field(
+        usage, ("cachedContentTokenCount", "cached_content_token_count")
+    )
+    if gemini_cached is not None:
+        return gemini_cached
+    return None
+
+
+def _coerce_usage_with_status(usage: Any) -> tuple[UsageRecord, bool]:
     if isinstance(usage, UsageRecord):
-        return usage
-    prompt_tokens = int(
-        _get_field(usage, "prompt_tokens") or _get_field(usage, "input_tokens") or 0
+        if (
+            usage.prompt_tokens < 0
+            or usage.completion_tokens < 0
+            or usage.total_tokens < 0
+            or (usage.cached_tokens is not None and usage.cached_tokens < 0)
+        ):
+            return UsageRecord(prompt_tokens=0, completion_tokens=0, total_tokens=0), False
+        return usage, True
+    node = _unwrap_usage_node(usage)
+    if node is None:
+        return UsageRecord(prompt_tokens=0, completion_tokens=0, total_tokens=0), False
+
+    prompt_val, prompt_key = _first_int_field(
+        node,
+        ("prompt_tokens", "input_tokens", "promptTokenCount", "prompt_token_count"),
     )
-    completion_tokens = int(
-        _get_field(usage, "completion_tokens") or _get_field(usage, "output_tokens") or 0
+    comp_val, comp_key = _first_int_field(
+        node,
+        ("completion_tokens", "output_tokens", "candidatesTokenCount", "candidates_token_count"),
     )
-    total_raw = _get_field(usage, "total_tokens")
-    total_tokens = int(total_raw) if total_raw is not None else (prompt_tokens + completion_tokens)
-    return UsageRecord(
-        prompt_tokens=prompt_tokens,
-        completion_tokens=completion_tokens,
-        total_tokens=total_tokens,
-        cached_tokens=_extract_cached_tokens(usage),
+    total_val, total_key = _first_int_field(
+        node,
+        ("total_tokens", "totalTokenCount", "total_token_count"),
     )
+    cached_val = _extract_cached_tokens(node)
+
+    recognized = any(
+        x is not None for x in (prompt_val, comp_val, total_val, cached_val)
+    )
+    if not recognized:
+        return UsageRecord(prompt_tokens=0, completion_tokens=0, total_tokens=0), False
+
+    prompt_tokens = prompt_val or 0
+    completion_tokens = comp_val or 0
+    if comp_key in ("candidatesTokenCount", "candidates_token_count", None):
+        thoughts_val, _ = _first_int_field(
+            node, ("thoughtsTokenCount", "thoughts_token_count")
+        )
+        if thoughts_val is not None:
+            completion_tokens += thoughts_val
+
+    total_tokens = total_val if total_val is not None else (prompt_tokens + completion_tokens)
+    return (
+        UsageRecord(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=total_tokens,
+            cached_tokens=cached_val,
+        ),
+        True,
+    )
+
+
+def _coerce_usage(usage: Any) -> UsageRecord:
+    rec, _ = _coerce_usage_with_status(usage)
+    return rec
 
 
 class _RunState:
@@ -145,6 +226,7 @@ class _RunState:
 
         self._fallback_count = 0
         self._verification_skipped_count = 0
+        self._unrecognized_usage_calls = 0
         self._prefix_hash: str | None = None
         self._static_prefix_ratio: float | None = None
         self._cache_warnings: list[CacheLintWarning] = []
@@ -175,7 +257,13 @@ class _RunState:
         data: Any,
         *,
         focus_fields: Sequence[str] | None = None,
+        always_include_keys: Sequence[str] | None = None,
         output_schema: Any = None,
+        output_mode: OutputMode = "full",
+        editable_fields: Sequence[str] | None = None,
+        expected_changed_fields: int | None = None,
+        expected_calls: int = 1,
+        cached_read_factor: float = 1.0,
         shorten_output_keys: bool = True,
         keep_etag: bool = False,
         normalize_dates: bool = False,
@@ -183,14 +271,20 @@ class _RunState:
         max_table_cols: int = 15,
         min_table_rows: int = 3,
         max_verify_bytes: int | None = None,
-        id_field: str | None = None,
+        id_field: IdField | None = None,
     ) -> ShapedPayload:
         t0 = time.perf_counter()
         cap_bytes = max_verify_bytes if max_verify_bytes is not None else self.max_verify_bytes
         shaped = _codec_shape_input(
             data,
             focus_fields=focus_fields,
+            always_include_keys=always_include_keys,
             output_schema=output_schema,
+            output_mode=output_mode,
+            editable_fields=editable_fields,
+            expected_changed_fields=expected_changed_fields,
+            expected_calls=expected_calls,
+            cached_read_factor=cached_read_factor,
             shorten_output_keys=shorten_output_keys,
             keep_etag=keep_etag,
             normalize_dates=normalize_dates,
@@ -246,6 +340,9 @@ class _RunState:
         dynamic_blocks: Sequence[Any] = (),
         provider: ProviderKind = "generic",
         lint: bool = True,
+        shaped: ShapedPayload | None = None,
+        format_hint: str | None = None,
+        hint_placement: Literal["dynamic", "static"] = "dynamic",
     ) -> PromptResult:
         t0 = time.perf_counter()
         result = assemble_prompt(
@@ -254,6 +351,9 @@ class _RunState:
             provider=provider,
             tokenizer=self.tokenizer,
             lint=lint,
+            shaped=shaped,
+            format_hint=format_hint,
+            hint_placement=hint_placement,
         )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         with self._lock:
@@ -270,8 +370,13 @@ class _RunState:
         *,
         reverse_key_map: dict[str, str] | None = None,
         mode: OutputMode = "full",
-        id_field: str | None = None,
+        id_field: IdField | None = None,
         strict: bool = False,
+        unknown_keys: UnknownKeyPolicy = "aliases",
+        recover_contracts: bool = True,
+        missing_parked: MissingParkedPolicy = "reinsert",
+        unknown_delta: UnknownDeltaPolicy = "drop",
+        nested_id_fields: Mapping[str, IdField] | None = None,
     ) -> Any:
         t0 = time.perf_counter()
         if self.shadow and shaped is not None and shaped.shadow:
@@ -282,6 +387,8 @@ class _RunState:
                 reverse_key_map={},
                 mode="full",
                 strict=strict,
+                unknown_keys=unknown_keys,
+                recover_contracts=recover_contracts,
             )
         else:
             res = _codec_rehydrate_detailed(
@@ -291,6 +398,11 @@ class _RunState:
                 mode=mode,
                 id_field=id_field,
                 strict=strict,
+                unknown_keys=unknown_keys,
+                recover_contracts=recover_contracts,
+                missing_parked=missing_parked,
+                unknown_delta=unknown_delta,
+                nested_id_fields=nested_id_fields,
             )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -326,9 +438,18 @@ class _RunState:
             return self._turns
 
     def record_usage(self, usage: Any, *, llm_ms: float | None = None) -> UsageRecord:
-        rec = _coerce_usage(usage)
+        rec, recognized = _coerce_usage_with_status(usage)
         with self._lock:
             self._check_turn_cap_locked()
+            if not recognized:
+                self._unrecognized_usage_calls += 1
+                if self.max_tokens is not None:
+                    raise BudgetExceededError(
+                        "max_tokens", self.max_tokens, self._provider_total_tok
+                    )
+                if llm_ms is not None:
+                    self._llm_ms += llm_ms
+                return rec
             next_total = self._provider_total_tok + rec.total_tokens
             if self.max_tokens is not None and next_total > self.max_tokens:
                 raise BudgetExceededError("max_tokens", self.max_tokens, next_total)
@@ -489,6 +610,7 @@ class _RunState:
                 prefix_hash=self._prefix_hash,
                 static_prefix_ratio=self._static_prefix_ratio,
                 cache_warnings=list(self._cache_warnings),
+                unrecognized_usage_calls=self._unrecognized_usage_calls,
             )
 
 
@@ -533,7 +655,13 @@ class _BaseRun:
         data: Any,
         *,
         focus_fields: Sequence[str] | None = None,
+        always_include_keys: Sequence[str] | None = None,
         output_schema: Any = None,
+        output_mode: OutputMode = "full",
+        editable_fields: Sequence[str] | None = None,
+        expected_changed_fields: int | None = None,
+        expected_calls: int = 1,
+        cached_read_factor: float = 1.0,
         shorten_output_keys: bool = True,
         keep_etag: bool = False,
         normalize_dates: bool = False,
@@ -541,12 +669,18 @@ class _BaseRun:
         max_table_cols: int = 15,
         min_table_rows: int = 3,
         max_verify_bytes: int | None = None,
-        id_field: str | None = None,
+        id_field: IdField | None = None,
     ) -> ShapedPayload:
         return self._state.shape_input(
             data,
             focus_fields=focus_fields,
+            always_include_keys=always_include_keys,
             output_schema=output_schema,
+            output_mode=output_mode,
+            editable_fields=editable_fields,
+            expected_changed_fields=expected_changed_fields,
+            expected_calls=expected_calls,
+            cached_read_factor=cached_read_factor,
             shorten_output_keys=shorten_output_keys,
             keep_etag=keep_etag,
             normalize_dates=normalize_dates,
@@ -564,12 +698,18 @@ class _BaseRun:
         dynamic_blocks: Sequence[Any] = (),
         provider: ProviderKind = "generic",
         lint: bool = True,
+        shaped: ShapedPayload | None = None,
+        format_hint: str | None = None,
+        hint_placement: Literal["dynamic", "static"] = "dynamic",
     ) -> PromptResult:
         return self._state.build_prompt(
             static_blocks=static_blocks,
             dynamic_blocks=dynamic_blocks,
             provider=provider,
             lint=lint,
+            shaped=shaped,
+            format_hint=format_hint,
+            hint_placement=hint_placement,
         )
 
     def rehydrate(
@@ -579,8 +719,13 @@ class _BaseRun:
         *,
         reverse_key_map: dict[str, str] | None = None,
         mode: OutputMode = "full",
-        id_field: str | None = None,
+        id_field: IdField | None = None,
         strict: bool = False,
+        unknown_keys: UnknownKeyPolicy = "aliases",
+        recover_contracts: bool = True,
+        missing_parked: MissingParkedPolicy = "reinsert",
+        unknown_delta: UnknownDeltaPolicy = "drop",
+        nested_id_fields: Mapping[str, IdField] | None = None,
     ) -> Any:
         return self._state.rehydrate(
             llm_output,
@@ -589,6 +734,11 @@ class _BaseRun:
             mode=mode,
             id_field=id_field,
             strict=strict,
+            unknown_keys=unknown_keys,
+            recover_contracts=recover_contracts,
+            missing_parked=missing_parked,
+            unknown_delta=unknown_delta,
+            nested_id_fields=nested_id_fields,
         )
 
     def record_turn(self) -> int:

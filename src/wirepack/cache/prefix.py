@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, Literal
 
 from wirepack.codec.input import serialize_json
 from wirepack.types import (
@@ -14,6 +14,7 @@ from wirepack.types import (
     DefaultCharTokenizer,
     PromptResult,
     ProviderKind,
+    ShapedPayload,
     Tokenizer,
 )
 
@@ -201,13 +202,27 @@ def assemble_prompt(
     provider: ProviderKind = "generic",
     tokenizer: Tokenizer | None = None,
     lint: bool = True,
+    shaped: ShapedPayload | None = None,
+    format_hint: str | None = None,
+    hint_placement: Literal["dynamic", "static"] = "dynamic",
 ) -> PromptResult:
     """Partition static and dynamic blocks into a byte-stable cache-friendly prompt."""
     tok = tokenizer or DefaultCharTokenizer()
-    warnings = lint_static_blocks(static_blocks) if lint else []
+    effective_hint = (
+        format_hint if format_hint is not None else (shaped.format_hint if shaped else None)
+    )
+    eff_static = list(static_blocks)
+    eff_dynamic = list(dynamic_blocks)
+    if effective_hint:
+        if hint_placement == "static":
+            eff_static.append(effective_hint)
+        else:
+            eff_dynamic.insert(0, effective_hint)
 
-    static_parts = [part for b in static_blocks if (part := _canonicalize_block(b))]
-    dynamic_parts = [part for b in dynamic_blocks if (part := _format_dynamic_block(b))]
+    warnings = lint_static_blocks(eff_static) if lint else []
+
+    static_parts = [part for b in eff_static if (part := _canonicalize_block(b))]
+    dynamic_parts = [part for b in eff_dynamic if (part := _format_dynamic_block(b))]
 
     static_prefix = "\n\n".join(static_parts)
     dynamic_suffix = "\n\n".join(dynamic_parts)
@@ -252,7 +267,14 @@ class PromptBuilder:
         self._static_blocks.append(block)
         return self
 
-    def build(self, dynamic_blocks: Sequence[Any] = ()) -> PromptResult:
+    def build(
+        self,
+        dynamic_blocks: Sequence[Any] = (),
+        *,
+        shaped: ShapedPayload | None = None,
+        format_hint: str | None = None,
+        hint_placement: Literal["dynamic", "static"] = "dynamic",
+    ) -> PromptResult:
         """Build a PromptResult combining frozen static prefix with dynamic suffix."""
         return assemble_prompt(
             static_blocks=self._static_blocks,
@@ -260,4 +282,7 @@ class PromptBuilder:
             provider=self._provider,
             tokenizer=self._tokenizer,
             lint=self._lint,
+            shaped=shaped,
+            format_hint=format_hint,
+            hint_placement=hint_placement,
         )
