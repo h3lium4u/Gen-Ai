@@ -903,7 +903,7 @@ def shape_input(
     key_map: dict[str, str] = {}
     reverse_key_map: dict[str, str] = {}
     legend = ""
-    if shorten_output_keys and not fallback_used:
+    if shorten_output_keys and output_mode != "read" and not fallback_used:
         from wirepack.codec.output import build_key_map
 
         source_for_keys = output_schema if output_schema is not None else focused_data

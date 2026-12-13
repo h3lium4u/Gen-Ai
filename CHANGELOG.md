@@ -2,6 +2,14 @@
 
 All notable changes to `wirepack` are documented in this file.
 
+## [0.2.1] - 2026-12-13
+
+### Fixed (Break-Even Guards & Short-Sentence Read Optimization)
+- **Whole-manifest & per-field break-even guard (`wirepack.vault`):** `plan_exposure()` keeps short non-denied scalar strings inline when parking would add net manifest overhead, and rolls back small non-denied `@vault` manifests (`total_parked_chars <= len(manifest_text) + 32`) back inline while keeping `DisclosurePolicy.deny_paths` / `allow_paths` strictly withheld.
+- **Read-only output mode & tighter `KEYMAP:` floor (`wirepack.codec.output`, `wirepack.codec.input`, `wirepack.run`):** Added `output_mode="read"` on `build_key_map()`, `shape_input()`, and `Run.shape_input()` to disable key shortening (`skipped_by_breakeven=True`, empty `KEYMAP:`) for 1-sentence / prose-only read calls, and raised the default `min_net_savings_chars` floor from `1` to `4`.
+- **Cache-safe conditional `@probe` hints (`wirepack.decision`, `wirepack.run`):** Added `include_probe_hint: bool | None = None` on `build_decision_instruction()`, `build_decision_prompt()`, `build_explanation_prompt()`, `decide_loop*()`, and `Run*`. Default `None` omits `@probe` instructions on `L0` and `max_probe_rounds == 0` while preserving identical `prefix_hash` across all-inline vs. parked `L1` calls.
+- **Skip unique ID columns in categorical counts (`wirepack.vault`):** `_summarize_list_collection()` emits `counts={...}` only when `1 <= len(counts) <= 8` and `len(counts) < len(col_vals)`, avoiding wasted metadata on single-row lists and all-unique identifier columns.
+
 ## [0.2.0] - 2026-12-13
 
 ### Added (`wirepack` Lens: Smart Vault + `@probe` + Decision Compiler)

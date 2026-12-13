@@ -406,13 +406,13 @@ def _summarize_list_collection(
             lines.append(f"{col_path}: range={dt_min}..{dt_max}{win_str}{suffix}")
             continue
 
-        # Low-cardinality categorical counts (<= 8 distinct scalar values)
+        # Low-cardinality categorical counts (<= 8 distinct values, with at least one repeat)
         if all(isinstance(v, (str, bool, int)) for v in col_vals):
             counts: dict[str, int] = {}
             for v in col_vals:
                 sv = "true" if v is True else ("false" if v is False else str(v))
                 counts[sv] = counts.get(sv, 0) + 1
-            if 1 <= len(counts) <= 8:
+            if 1 <= len(counts) <= 8 and len(counts) < len(col_vals):
                 values[f"{col_path}.counts"] = dict(sorted(counts.items()))
                 pairs = ",".join(f"{k}:{cnt}" for k, cnt in sorted(counts.items()))
                 lines.append(f"{col_path}: counts={{{pairs}}}{suffix}")
@@ -622,6 +622,51 @@ def _select_tier(
     return "L1"
 
 
+def _should_inline_l1_scalar(
+    val: Any,
+    scalar_inline_max_tokens: int,
+    min_park_str_len: int,
+) -> bool:
+    if _is_scalar_inline(val, scalar_inline_max_tokens):
+        return True
+    return isinstance(val, str) and len(val) <= min_park_str_len
+
+
+def _encode_inline_view(inline_obj: Any) -> tuple[str, ShapeKind]:
+    analysis = inspect_shape(inline_obj)
+    chosen_shape: ShapeKind = analysis.shape
+    if chosen_shape == "tabular":
+        from wirepack.codec.input import encode_tabular
+
+        return encode_tabular(inline_obj, analysis.columns), chosen_shape
+    if isinstance(inline_obj, dict):
+        from wirepack.codec.input import encode_tabular
+
+        subtables: list[tuple[str, str]] = []
+        remainder: dict[str, Any] = {}
+        for k, v in inline_obj.items():
+            if isinstance(k, str) and isinstance(v, list):
+                sub_analysis = inspect_shape(v)
+                if sub_analysis.shape == "tabular":
+                    tbl = encode_tabular(v, sub_analysis.columns)
+                    raw_sub = serialize_json(v)
+                    if len(tbl) + len(k) + 16 < len(raw_sub):
+                        subtables.append((k, tbl))
+                        continue
+            remainder[k] = v
+        if subtables:
+            parts: list[str] = []
+            if remainder:
+                parts.append(serialize_json(remainder))
+            for sk, stbl in subtables:
+                parts.append(f"@subtable {sk}:\n{stbl}")
+            return "\n".join(parts), chosen_shape
+        return serialize_json(inline_obj), chosen_shape
+    if isinstance(inline_obj, list):
+        return serialize_json(inline_obj), chosen_shape
+    return str(inline_obj), chosen_shape
+
+
 def plan_exposure(
     data: Any,
     *,
@@ -825,12 +870,15 @@ def plan_exposure(
 
             if isinstance(v, dict):
                 sub_leaves = _flatten_leaf_paths(v, k)
+                min_park_str_len = max(preview_chars + 16, 64)
                 small_dict_inline = (
                     eff_tier == "L1"
                     and len(v) <= 8
                     and all(
                         not isinstance(sv, (dict, list))
-                        and _is_scalar_inline(sv, scalar_inline_max_tokens)
+                        and _should_inline_l1_scalar(
+                            sv, scalar_inline_max_tokens, min_park_str_len
+                        )
                         for sv in v.values()
                     )
                 )
@@ -858,6 +906,7 @@ def plan_exposure(
                 continue
 
             # Top-level scalar
+            min_park_str_len = max(preview_chars + 16, 64)
             if k in must_set:
                 inline_dict[k] = v
                 visible_reasons[k] = "must_see"
@@ -871,10 +920,10 @@ def plan_exposure(
                 else:
                     parked_entries[k] = v
             else:
-                # L1 scalar-inline policy
-                if _is_scalar_inline(v, scalar_inline_max_tokens) or (
-                    id_cols is not None and k in id_cols
-                ):
+                # L1 scalar-inline policy (plus per-field manifest break-even)
+                if _should_inline_l1_scalar(
+                    v, scalar_inline_max_tokens, min_park_str_len
+                ) or (id_cols is not None and k in id_cols):
                     inline_dict[k] = v
                     visible_reasons[k] = "scalar_inline"
                 else:
@@ -897,6 +946,37 @@ def plan_exposure(
         inline_obj = inline_dict
         _ = flat_leaves  # keep linter happy if needed
 
+    manifest_text = _build_vault_manifest(
+        parked_entries,
+        max_entries=max_manifest_entries,
+        preview_chars=preview_chars,
+    )
+
+    # Whole-manifest rollback guard (L1): un-park non-denied candidates when @vault > content
+    if eff_tier == "L1" and parked_entries and manifest_text:
+        total_parked_chars = 0
+        for pv in parked_entries.values():
+            if isinstance(pv, (dict, list)):
+                try:
+                    total_parked_chars += len(serialize_json(pv))
+                except Exception:
+                    total_parked_chars += len(str(pv))
+            else:
+                total_parked_chars += len(str(pv))
+        if total_parked_chars <= len(manifest_text) + 32:
+            for p_key in list(parked_entries.keys()):
+                if is_path_denied(p_key, pol):
+                    continue
+                p_val = parked_entries.pop(p_key)
+                if p_key == "items" and isinstance(scrubbed, list):
+                    inline_obj = copy.deepcopy(p_val)
+                    visible_reasons["$"] = "breakeven_inline"
+                elif isinstance(inline_obj, dict):
+                    _set_nested_path(inline_obj, p_key, copy.deepcopy(p_val))
+                    visible_reasons[p_key] = "breakeven_inline"
+            if not parked_entries:
+                manifest_text = ""
+
     # Derived facts over parked list-of-dicts paths (or custom derive funcs)
     parked_list_paths = [p for p, pv in parked_entries.items() if isinstance(pv, list)]
     derived = build_derived_facts(
@@ -909,50 +989,9 @@ def plan_exposure(
     )
     warnings.extend(derived.warnings)
 
-    # Encode inline_obj adaptively (including nested uniform @subtable compaction)
-    analysis = inspect_shape(inline_obj)
-    chosen_shape: ShapeKind = analysis.shape
-    if chosen_shape == "tabular":
-        from wirepack.codec.input import encode_tabular
-
-        inline_text = encode_tabular(inline_obj, analysis.columns)
-    elif isinstance(inline_obj, dict):
-        from wirepack.codec.input import encode_tabular
-
-        subtables: list[tuple[str, str]] = []
-        remainder: dict[str, Any] = {}
-        for k, v in inline_obj.items():
-            if isinstance(k, str) and isinstance(v, list):
-                sub_analysis = inspect_shape(v)
-                if sub_analysis.shape == "tabular":
-                    tbl = encode_tabular(v, sub_analysis.columns)
-                    raw_sub = serialize_json(v)
-                    if len(tbl) + len(k) + 16 < len(raw_sub):
-                        subtables.append((k, tbl))
-                        continue
-            remainder[k] = v
-        if subtables:
-            parts: list[str] = []
-            if remainder:
-                parts.append(serialize_json(remainder))
-            for sk, stbl in subtables:
-                parts.append(f"@subtable {sk}:\n{stbl}")
-            inline_text = "\n".join(parts)
-        else:
-            inline_text = serialize_json(inline_obj)
-    elif isinstance(inline_obj, list):
-        inline_text = serialize_json(inline_obj)
-    else:
-        inline_text = str(inline_obj)
-
+    inline_text, chosen_shape = _encode_inline_view(inline_obj)
     if len(inline_text.encode("utf-8")) > max_verify_bytes:
         notes.append("verification_skipped")
-
-    manifest_text = _build_vault_manifest(
-        parked_entries,
-        max_entries=max_manifest_entries,
-        preview_chars=preview_chars,
-    )
 
     facts_text = ""
     if derived.facts:

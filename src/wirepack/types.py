@@ -6,7 +6,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 
 TriState = Literal["true", "false", "unknown"]
 ShapeKind = Literal["tabular", "compact_json", "passthrough"]
-OutputMode = Literal["full", "delta"]
+OutputMode = Literal["full", "delta", "read"]
 ProviderKind = Literal["generic", "openai", "anthropic", "gemini"]
 IdField = str | Sequence[str]
 

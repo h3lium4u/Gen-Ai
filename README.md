@@ -99,10 +99,13 @@ with wirepack.Run(session_id="lens-101") as run:
     # decision.status in ("READY", "NEEDS_CONTEXT", "ABSTAIN"); decision.text rendered in <1ms ($0 tokens)
 ```
 
-- **Exposure Tiers (`L0` / `L1` / `L2`):** `L0` compacts full payloads (including nested uniform `@subtable` arrays) with zero omissions; `L1` keeps short scalars inline (`scalar_inline_max_tokens=8`), parks heavy strings/arrays in `Run` RAM, emits `Decimal` Derived Facts (tagged `[PARTIAL_PAGE]` when pagination is truncated), and lists a hierarchical `@vault` manifest; `L2` applies strict focus.
-- **`DisclosurePolicy` Security Boundary:** Paths matching `deny_paths` (or outside `allow_paths`) are scrubbed from inline views, derived facts, scouts, `@vault` manifests/previews, templates, and `@probe` lookups.
+- **Exposure Tiers (`L0` / `L1` / `L2`):** `L0` compacts full payloads (including nested uniform `@subtable` arrays) with zero omissions; `L1` keeps short scalars inline (`scalar_inline_max_tokens=8`) and uses a whole-manifest break-even guard to omit `@vault` when parking would cost more chars than inlining; `L2` applies strict focus.
+- **`DisclosurePolicy` Security Boundary:** Paths matching `deny_paths` (or outside `allow_paths`) are scrubbed from inline views, derived facts, scouts, `@vault` manifests/previews, templates, and `@probe` lookups (never rolled back inline by break-even guards).
+- **Short-Sentence & Read Controls (`output_mode="read"`, `include_probe_hint`):** Pass `output_mode="read"` to `shape_input()` / `build_key_map()` to disable `KEYMAP:` bloat on 1-sentence or prose-only read calls. `include_probe_hint=None` (default) omits `@probe` instructions on `L0` and `max_probe_rounds == 0` while keeping `prefix_hash` cache-stable across `L1` records.
 - **Scouts, `AffinityStore` & `ShadowAuditTracker`:** Schema-agnostic scouts (`ErrorEnvelope`, `MinorityFlag <= 15%`, `Median/MAD`, `NullDensity`, BM25 policy linker, plus `CrossFieldRatioScout`/`ThresholdScout`/`SequenceScout`) promote risky parked fields; caller-owned `AffinityStore` learns EMA (`0.95/0.05`) promotions without globals; `ShadowAuditTracker` monitors `L1` vs `L0` drift with exact 95% Wilson confidence intervals.
 - **Async Parity:** Use `async with wirepack.AsyncRun(...) as run:` (`await run.decide_loop(...)`).
+
+> **When to use Lens on short-sentence APIs:** Warm prompt caches win starting from **4+ fields** because the static `@decision` prefix is cached at ~10% cost while output shrinks. Single uncached calls break even once payloads carry **heavy text blobs** or **~10+ history rows**. For tiny uncached 1-sentence reads, use `shape_input(..., output_mode="read")` for zero `KEYMAP:`/`@vault` overhead.
 
 ---
 
@@ -186,7 +189,7 @@ Measured offline via `uv run wirepack bench --pivotal` across **60 paired counte
 | `A0_Raw_Prose` | 60 | 100.0% | 100.0% | 0 | 838.2 | 76.0 | 1142.2 | +0.0% |
 | `A1_Raw_Decision` | 60 | 100.0% | 100.0% | 0 | 933.6 | 12.0 | 981.6 | +14.1% |
 | `A2_Blind_Focus` *(neg. control)* | 60 | 0.0% | 0.0% | 0 | 27.0 | 8.0 | 59.0 | +94.8% |
-| `A3_L0_Compact_Full` | 60 | 100.0% | 100.0% | 0 | 451.5 | 12.0 | 499.5 | +56.3% |
+| `A3_L0_Compact_Full` | 60 | 100.0% | 100.0% | 0 | 418.2 | 12.0 | 466.2 | +59.2% |
 | `A4_L1_Vault_1Call` | 60 | 75.0% | 100.0% | 0 | 240.5 | 12.0 | 288.5 | +74.7% |
 | `A5_L1_Probe_Lazy` | 60 | 100.0% | 100.0% | 0 | 309.0 | 14.0 | 365.0 | +68.0% |
 

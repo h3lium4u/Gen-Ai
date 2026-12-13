@@ -103,7 +103,7 @@ def build_key_map(
     *,
     expected_rows: int = 1,
     output_weight: float = 3.0,
-    min_net_savings_chars: int = 1,
+    min_net_savings_chars: int | None = None,
     force: bool = False,
     mode: OutputMode = "full",
     editable_fields: Sequence[str] | None = None,
@@ -114,6 +114,9 @@ def build_key_map(
     pinned_key_map: Mapping[str, str] | None = None,
 ) -> OutputKeyMap:
     """Build deterministic alphabetically sorted short keys with a break-even guard."""
+    if mode == "read":
+        return OutputKeyMap(skipped_by_breakeven=True)
+
     keys = _extract_keys_any(schema_or_sample)
     if not keys:
         return OutputKeyMap()
@@ -197,7 +200,12 @@ def build_key_map(
     amortized_legend = legend_chars * (1.0 + (n_calls - 1) * cached_read_factor) / n_calls
     net_savings = output_weight * est_savings - amortized_legend
 
-    if not force and net_savings < min_net_savings_chars:
+    eff_min_savings = (
+        min_net_savings_chars
+        if min_net_savings_chars is not None
+        else 4
+    )
+    if not force and net_savings < eff_min_savings:
         return OutputKeyMap(
             key_map={},
             reverse_key_map={},
@@ -274,6 +282,8 @@ def build_output_instruction(
                 "Return ONLY modified fields as a JSON delta "
                 "(omit unchanged fields; use null only to explicitly clear a value)."
             )
+    elif mode == "read":
+        parts.append("Respond concisely based on the provided data.")
     else:
         parts.append("Return valid JSON only.")
     return "\n".join(parts)

@@ -730,6 +730,7 @@ class _RunState:
         allow_patterns: Sequence[str] = (),
         policy_text: str = "",
         user_message: str = "",
+        include_probe_hint: bool | None = None,
     ) -> PromptResult:
         t0 = time.perf_counter()
         result = _dec_build_prompt(
@@ -744,6 +745,7 @@ class _RunState:
             allow_patterns=allow_patterns,
             policy_text=policy_text,
             user_message=user_message,
+            include_probe_hint=include_probe_hint,
         )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         with self._lock:
@@ -766,6 +768,7 @@ class _RunState:
         lint_ignore: Collection[str] | None = None,
         allow_patterns: Sequence[str] = (),
         user_message: str = "Explain this decision concisely citing the verified evidence IDs.",
+        include_probe_hint: bool | None = None,
     ) -> PromptResult:
         t0 = time.perf_counter()
         result = _dec_build_explanation(
@@ -780,6 +783,7 @@ class _RunState:
             lint_ignore=lint_ignore,
             allow_patterns=allow_patterns,
             user_message=user_message,
+            include_probe_hint=include_probe_hint,
         )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         with self._lock:
@@ -1137,6 +1141,7 @@ class _BaseRun:
         allow_patterns: Sequence[str] = (),
         policy_text: str = "",
         user_message: str = "",
+        include_probe_hint: bool | None = None,
     ) -> PromptResult:
         return self._state.build_decision_prompt(
             view,
@@ -1149,6 +1154,7 @@ class _BaseRun:
             allow_patterns=allow_patterns,
             policy_text=policy_text,
             user_message=user_message,
+            include_probe_hint=include_probe_hint,
         )
 
     def build_explanation_prompt(
@@ -1164,6 +1170,7 @@ class _BaseRun:
         lint_ignore: Collection[str] | None = None,
         allow_patterns: Sequence[str] = (),
         user_message: str = "Explain this decision concisely citing the verified evidence IDs.",
+        include_probe_hint: bool | None = None,
     ) -> PromptResult:
         return self._state.build_explanation_prompt(
             view,
@@ -1176,6 +1183,7 @@ class _BaseRun:
             lint_ignore=lint_ignore,
             allow_patterns=allow_patterns,
             user_message=user_message,
+            include_probe_hint=include_probe_hint,
         )
 
     def fulfill_probe(
@@ -1246,6 +1254,7 @@ class Run(_BaseRun):
         resolver: Callable[[str], Any] | None = None,
         strict: bool = False,
         affinity_store: AffinityStore | None = None,
+        include_probe_hint: bool | None = None,
     ) -> DecisionResult:
         """Execute bounded 1-round @probe -> @decision loop synchronously inside this Run."""
         if view.gate_short_circuit:
@@ -1266,6 +1275,7 @@ class Run(_BaseRun):
                 allow_patterns=allow_patterns,
                 policy_text=policy_text,
                 user_message=user_message,
+                include_probe_hint=include_probe_hint,
             )
             raw_resp = call_llm(prompt)
             result = self.parse_decision(
@@ -1322,6 +1332,7 @@ class AsyncRun(_BaseRun):
         resolver: Callable[[str], Any] | None = None,
         strict: bool = False,
         affinity_store: AffinityStore | None = None,
+        include_probe_hint: bool | None = None,
     ) -> DecisionResult:
         """Execute bounded 1-round @probe -> @decision loop asynchronously inside this AsyncRun."""
         if view.gate_short_circuit:
@@ -1342,6 +1353,7 @@ class AsyncRun(_BaseRun):
                 allow_patterns=allow_patterns,
                 policy_text=policy_text,
                 user_message=user_message,
+                include_probe_hint=include_probe_hint,
             )
             maybe_awaitable = call_llm(prompt)
             raw_resp = (

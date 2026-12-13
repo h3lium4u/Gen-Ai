@@ -126,8 +126,12 @@ class DecisionResult:
     notes: tuple[str, ...] = ()
 
 
-def build_decision_instruction(spec: DecisionSpec) -> str:
-    """Build deterministic static instructions for @decision and @probe output."""
+def build_decision_instruction(
+    spec: DecisionSpec,
+    *,
+    include_probe_hint: bool = True,
+) -> str:
+    """Build deterministic static instructions for @decision and optional @probe output."""
     lines: list[str] = [
         "Decision Output Contract:",
         f"- Allowed actions: {', '.join(spec.actions)}",
@@ -151,18 +155,29 @@ def build_decision_instruction(spec: DecisionSpec) -> str:
             "- First write <=3 ultra-brief Chain-of-Draft bullet thoughts (<=8 words each), "
             "then emit the final @decision or @probe block."
         )
-    lines.extend(
-        [
-            "Reply with either a @decision block or a @probe block (not both):",
-            "@decision",
-            "action=<ACTION>",
-            "reasons=<CODE1,CODE2>",
-            "ev=<E1,E2>",
-            "Or if pivotal parked/external context is missing:",
-            "@probe",
-            "p1=<path_or_prefix.*_or_r:external_path>",
-        ]
-    )
+    if include_probe_hint:
+        lines.extend(
+            [
+                "Reply with either a @decision block or a @probe block (not both):",
+                "@decision",
+                "action=<ACTION>",
+                "reasons=<CODE1,CODE2>",
+                "ev=<E1,E2>",
+                "Or if pivotal parked/external context is missing:",
+                "@probe",
+                "p1=<path_or_prefix.*_or_r:external_path>",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "Reply with a @decision block:",
+                "@decision",
+                "action=<ACTION>",
+                "reasons=<CODE1,CODE2>",
+                "ev=<E1,E2>",
+            ]
+        )
     return "\n".join(lines)
 
 
@@ -577,6 +592,18 @@ def fulfill_probe(
     )
 
 
+def _resolve_probe_hint(
+    view: VaultView,
+    spec: DecisionSpec,
+    include_probe_hint: bool | None,
+) -> bool:
+    if include_probe_hint is not None:
+        return include_probe_hint
+    return spec.max_probe_rounds > 0 and (
+        view.ledger.tier != "L0" or view.resolver is not None
+    )
+
+
 def build_decision_prompt(
     view: VaultView,
     spec: DecisionSpec,
@@ -590,10 +617,12 @@ def build_decision_prompt(
     allow_patterns: Sequence[str] = (),
     policy_text: str = "",
     user_message: str = "",
+    include_probe_hint: bool | None = None,
 ) -> PromptResult:
     """Assemble a prefix-cache-stable decision prompt keeping manifests/facts in dynamic suffix."""
+    eff_probe_hint = _resolve_probe_hint(view, spec, include_probe_hint)
     eff_static = list(static_blocks)
-    eff_static.append(build_decision_instruction(spec))
+    eff_static.append(build_decision_instruction(spec, include_probe_hint=eff_probe_hint))
     if policy_text:
         eff_static.append(policy_text)
 
@@ -632,11 +661,13 @@ def build_explanation_prompt(
     lint_ignore: Collection[str] | None = None,
     allow_patterns: Sequence[str] = (),
     user_message: str = "Explain this decision concisely citing the verified evidence IDs.",
+    include_probe_hint: bool | None = None,
 ) -> PromptResult:
     """Build an on-demand lazy prose prompt sharing the exact static prefix of Decision calls."""
     eff_static = list(static_blocks)
     if spec is not None:
-        eff_static.append(build_decision_instruction(spec))
+        eff_probe_hint = _resolve_probe_hint(view, spec, include_probe_hint)
+        eff_static.append(build_decision_instruction(spec, include_probe_hint=eff_probe_hint))
     if policy_text:
         eff_static.append(policy_text)
 
@@ -996,6 +1027,7 @@ def decide_loop(
     lint: bool = True,
     resolver: Callable[[str], Any] | None = None,
     strict: bool = False,
+    include_probe_hint: bool | None = None,
 ) -> DecisionResult:
     """Execute bounded 1-round @probe -> @decision loop synchronously with caller's LLM SDK."""
     if view.gate_short_circuit:
@@ -1015,6 +1047,7 @@ def decide_loop(
             lint=lint,
             policy_text=policy_text,
             user_message=user_message,
+            include_probe_hint=include_probe_hint,
         )
         raw_resp = call_llm(prompt)
         result = parse_decision(raw_resp, view, spec, strict=strict)
@@ -1058,6 +1091,7 @@ async def decide_loop_async(
     lint: bool = True,
     resolver: Callable[[str], Any] | None = None,
     strict: bool = False,
+    include_probe_hint: bool | None = None,
 ) -> DecisionResult:
     """Async counterpart to ``decide_loop`` with identical probe and cache semantics."""
     if view.gate_short_circuit:
@@ -1077,6 +1111,7 @@ async def decide_loop_async(
             lint=lint,
             policy_text=policy_text,
             user_message=user_message,
+            include_probe_hint=include_probe_hint,
         )
         raw_resp = await call_llm(prompt)
         result = parse_decision(raw_resp, view, spec, strict=strict)
