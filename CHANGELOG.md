@@ -2,6 +2,27 @@
 
 All notable changes to `wirepack` are documented in this file.
 
+## [0.2.0] - 2026-12-13
+
+### Added (`wirepack` Lens: Smart Vault + `@probe` + Decision Compiler)
+- **Smart Vault (`wirepack.vault`):**
+  - Exposure tiers (`L0` Compact-Full with nested `@subtable` array compaction, `L1` Smart Vault scalar-inline policy, `L2` Strict Focus), `must_see` overrides, and zero-cost deterministic `gate` short-circuits.
+  - Strict `DisclosurePolicy` (`deny_paths`, `allow_paths`, `max_probe_fields`, `max_probe_bytes`) and `DisclosureDeniedError` enforced across inline fields, derived facts, scouts, `@vault` manifests/previews, templates, and `@probe` calls.
+  - Exact `Decimal` `build_derived_facts()` (sums, min/max, explicit `now` date windows, categorical counts, custom `derive`) with `[PARTIAL_PAGE]` pagination-completeness propagation.
+  - Hierarchical `@vault` manifest (`<= 64` entries with subtree collapsing), request-scoped `EvidenceItem` IDs (`E1..En`), and immutable `ExposureLedger`.
+- **Deterministic Scouts & Affinity (`wirepack.scouts`):**
+  - Schema-agnostic `run_scouts()` (Error envelope, Minority flag `<= 15%`, Median/MAD outlier with `MAD == 0` guard, Null-density/missing-key, zero-dependency BM25 policy linker, and `reveal_when` rules) plus `CrossFieldRatioScout`, `ThresholdScout`, and `SequenceScout`.
+  - Caller-owned `AffinityStore` (`load`, `save`, `record_outcome`, `get_promoted`) with `schema_fingerprint()`.
+- **Decision Compiler & `@probe` (`wirepack.decision`):**
+  - `DecisionSpec`, `NumRange`, `DecisionResult`, `ProbeResult`, `TemplateRenderError`, compact `@decision` / `@probe` (`p1=<path>`, `p2=<prefix>.*`, `p3=r:<external>`) protocol with hardened JSON fallback, `build_decision_prompt()`, `build_explanation_prompt()` (lazy prose sharing identical static `prefix_hash`), `fulfill_probe()`, `parse_decision()` (`READY` | `NEEDS_CONTEXT` | `ABSTAIN`), fail-closed `render_decision_text()`, `decide_loop()` / `decide_loop_async()`, and `ShadowAuditTracker` (95% Wilson score CI).
+- **`Run` / `AsyncRun` & Benchmark CLI:** Added `expose`, `build_decision_prompt`, `build_explanation_prompt`, `fulfill_probe`, `parse_decision`, and sync/async `decide_loop` methods, plus `wirepack bench --pivotal` (60-pair offline counterfactual harness).
+
+### Completed Deferred Backlog (`P2-1`, `P2-3`, `P3-1`, `P3-2`)
+- **Append-only `pinned_key_map`:** Added `OutputKeyMap.snapshot()` and `previous` / `pinned_key_map` to `build_key_map()` and `shape_input()` to keep aliases and legend prefixes stable across schema drift.
+- **Precision cache-break linter:** Added `datetime.date`-validated bare `YYYY-MM-DD` detection (`STATIC_CURRENT_DATE` / `STATIC_DATE`), code-span & placeholder UUID suppression, and `lint_ignore` / `allow_patterns`.
+- **Sieve dot-paths & list indices:** Added literal-key-first `_resolve_path()` and `_MISSING` sentinel across `filter_where()`, `top_k()`, and `group_summary()`.
+- **Honest REST multi-list pagination:** Added `items_key` and `PaginationInfo.source_key` with unambiguous convention matching and `row_count > total` -> `"unknown"` safety.
+
 ## [0.1.1] - 2026-12-12
 
 ### Fixed (P0 / P1 / P2 Core & Stress-Audit Hardening)

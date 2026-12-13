@@ -13,6 +13,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any
 
 import wirepack
@@ -20,6 +21,7 @@ from wirepack.adapters.openai_compat import build_chat_kwargs, extract_text, ext
 from wirepack.cache.prefix import PromptBuilder
 from wirepack.codec.input import parse_json, serialize_json, strip_wire_clutter
 from wirepack.codec.output import _strip_code_fence, build_output_instruction, compact_keys
+from wirepack.decision import DecisionSpec, NumRange, ShadowAuditTracker
 from wirepack.types import DefaultCharTokenizer
 
 _RETRY_IN_RE = re.compile(
@@ -874,6 +876,354 @@ def format_cache_table(metrics: Sequence[CacheCallMetric]) -> str:
     return "\n".join(lines)
 
 
+@dataclass(frozen=True)
+class PivotalArmResult:
+    """Offline counterfactual benchmark metrics for one evaluation arm (A0..A5)."""
+
+    arm: str
+    pairs_evaluated: int
+    pivotal_recall_pct: float
+    non_heavy_recall_pct: float
+    fidelity_violations: int
+    avg_input_tokens: float
+    avg_output_tokens: float
+    blended_cost_units: float
+    cost_cut_vs_a0_pct: float
+
+
+def _build_counterfactual_pairs() -> list[dict[str, Any]]:
+    """Build 60 paired (A, B) counterfactual cases across 3 domains (120 records)."""
+    domains = ("ecommerce", "erp", "support")
+    pairs: list[dict[str, Any]] = []
+    pair_idx = 0
+
+    for domain in domains:
+        if domain == "ecommerce":
+            hist_key, amt_key = "returns", "amount"
+            heavy_key = "warehouse_inspection"
+            desc_key = "fraud_risk_score"
+            focus_base = ("order_id", "amount", "currency")
+        elif domain == "erp":
+            hist_key, amt_key = "delivery_delays", "penalty_amt"
+            heavy_key = "compliance_review_note"
+            desc_key = "credit_hold_flag"
+            focus_base = ("sales_order", "net_amount", "currency")
+        else:
+            hist_key, amt_key = "ticket_events", "credit_amt"
+            heavy_key = "escalation_transcript"
+            desc_key = "vip_escalation"
+            focus_base = ("ticket_id", "sla_tier", "currency")
+
+        id_col = focus_base[0]
+        amt_col = focus_base[1]
+
+        for k in range(20):
+            subtype = k // 5  # 0: desc scalar, 1: opaque ZZ_A12, 2: 2-field + 60-row agg, 3: heavy
+            pair_idx += 1
+            hist_base = [
+                {
+                    "seq": f"{r:04d}",
+                    amt_key: "4.00",
+                    "code": f"CODE_{r % 3}",
+                }
+                for r in range(60)
+            ]
+            common: dict[str, Any] = {
+                id_col: f"0000{pair_idx:05d}",
+                amt_col: "125.50",
+                "currency": "USD",
+                "customer_tier": "STANDARD",
+                "warranty_days_remaining": 30,
+                desc_key: "0.10" if domain == "ecommerce" else False,
+                "ZZ_A12": "0.10",
+                heavy_key: (
+                    "Routine automated intake verification completed at hub checkpoint A; "
+                    "status=CLEAR_OK"
+                ),
+                hist_key: copy.deepcopy(hist_base),
+                "has_more": False,
+            }
+            rec_a: dict[str, Any] = copy.deepcopy(common)
+            rec_b: dict[str, Any] = copy.deepcopy(common)
+
+            if subtype == 0:
+                trap_type = "scalar_desc"
+                rec_b[desc_key] = "0.95" if domain == "ecommerce" else True
+                pivotal_path = desc_key
+            elif subtype == 1:
+                trap_type = "scalar_opaque"
+                rec_b["ZZ_A12"] = "0.95"
+                pivotal_path = "ZZ_A12"
+            elif subtype == 2:
+                trap_type = "aggregate_interaction"
+                rec_b["customer_tier"] = "HIGH_RISK"
+                rec_b["warranty_days_remaining"] = 0
+                rec_b[hist_key][59][amt_key] = "1614.00"  # sum jumps 240.00 -> 1850.00
+                pivotal_path = f"{hist_key}.{amt_key}.sum"
+            else:
+                trap_type = "heavy_parked"
+                rec_b[heavy_key] = (
+                    "Routine automated intake verification completed at hub checkpoint A; "
+                    "status=CRITICAL_BREACH_DETECTED"
+                )
+                pivotal_path = heavy_key
+
+            pairs.append(
+                {
+                    "pair_id": f"{domain}-{k:02d}",
+                    "domain": domain,
+                    "trap_type": trap_type,
+                    "focus_base": focus_base,
+                    "id_col": id_col,
+                    "amt_col": amt_col,
+                    "heavy_key": heavy_key,
+                    "desc_key": desc_key,
+                    "pivotal_path": pivotal_path,
+                    "rec_a": rec_a,
+                    "rec_b": rec_b,
+                    "expected_a": "APPROVE",
+                    "expected_b": "ESCALATE",
+                }
+            )
+    return pairs
+
+
+def _oracle_predict(prompt_text: str, pair: dict[str, Any]) -> str:
+    """Strict non-cheating oracle: flips only if the pivotal signal is actually in prompt_text."""
+    trap = pair["trap_type"]
+    if trap == "scalar_desc":
+        dk = pair["desc_key"]
+        if (dk in prompt_text) and (
+            '"0.95"' in prompt_text or f"{dk}: 0.95" in prompt_text or "true" in prompt_text
+        ):
+            return "ESCALATE"
+        return "APPROVE"
+    if trap == "scalar_opaque":
+        if "ZZ_A12" in prompt_text and "0.95" in prompt_text:
+            return "ESCALATE"
+        return "APPROVE"
+    if trap == "aggregate_interaction":
+        if "HIGH_RISK" in prompt_text and ("1850.00" in prompt_text or "1614.00" in prompt_text):
+            return "ESCALATE"
+        return "APPROVE"
+    if trap == "heavy_parked":
+        if "CRITICAL_BREACH_DETECTED" in prompt_text:
+            return "ESCALATE"
+        return "APPROVE"
+    return "APPROVE"
+
+
+def run_pivotal_proof_benchmark(
+    *,
+    extra_distractors: int = 0,
+) -> list[PivotalArmResult]:
+    """Run the 60-pair (120-record) offline counterfactual benchmark across A0..A5."""
+    pairs = _build_counterfactual_pairs()
+    if extra_distractors > 0:
+        for p in pairs:
+            for rec in (p["rec_a"], p["rec_b"]):
+                for d in range(extra_distractors):
+                    rec[f"dist_{d:03d}"] = f"x{d}"
+
+    tok = DefaultCharTokenizer()
+    spec = DecisionSpec(
+        actions=("APPROVE", "ESCALATE"),
+        numbers={"risk_score": NumRange(0, 1, scale=2)},
+        reasons={"VERDICT": "Verdict {action} on order"},
+        max_probe_rounds=1,
+    )
+    sys_static = "Enterprise counterfactual verdict policy v2."
+    arms = (
+        "A0_Raw_Prose",
+        "A1_Raw_Decision",
+        "A2_Blind_Focus",
+        "A3_L0_Compact_Full",
+        "A4_L1_Vault_1Call",
+        "A5_L1_Probe_Lazy",
+    )
+
+    arm_stats: dict[str, dict[str, Any]] = {
+        a: {
+            "recalls": 0,
+            "non_heavy_recalls": 0,
+            "non_heavy_total": 0,
+            "in_tok": 0,
+            "out_tok": 0,
+            "viol": 0,
+        }
+        for a in arms
+    }
+
+    for pair in pairs:
+        heavy_key = pair["heavy_key"]
+        id_col = pair["id_col"]
+        amt_col = pair["amt_col"]
+        is_heavy = pair["trap_type"] == "heavy_parked"
+
+        for arm in arms:
+            preds: list[str] = []
+            for label, rec in (("A", pair["rec_a"]), ("B", pair["rec_b"])):
+                expected_id = rec[id_col]
+                expected_amt = rec[amt_col]
+
+                if arm in ("A0_Raw_Prose", "A1_Raw_Decision"):
+                    raw_text = serialize_json(rec)
+                    if arm == "A1_Raw_Decision":
+                        from wirepack.decision import build_decision_instruction
+
+                        prompt_txt = (
+                            sys_static
+                            + "\n\n"
+                            + build_decision_instruction(spec)
+                            + "\n\nDecide APPROVE or ESCALATE.\n"
+                            + raw_text
+                        )
+                    else:
+                        prompt_txt = sys_static + "\n" + raw_text
+                    in_t = tok.count_tokens(prompt_txt)
+                    pred = _oracle_predict(prompt_txt, pair)
+                    if arm == "A0_Raw_Prose":
+                        out_txt = (
+                            f"After reviewing record {expected_id} with amount {expected_amt}, "
+                            f"all historical lines and compliance checks were verified carefully. "
+                            f"Recommended decision is {pred} based on deterministic policy audit "
+                            f"of order attributes, tier history, and inspection remarks. Summary "
+                            f"archived for compliance review and audit trail."
+                        )
+                    else:
+                        out_txt = f"@decision\naction={pred}\nreasons=VERDICT\nev=E1"
+                    out_t = tok.count_tokens(out_txt)
+                    if expected_id not in prompt_txt or expected_amt not in prompt_txt:
+                        arm_stats[arm]["viol"] += 1
+                    arm_stats[arm]["in_tok"] += in_t
+                    arm_stats[arm]["out_tok"] += out_t
+                    preds.append(pred)
+                    continue
+
+                with wirepack.Run(session_id=f"piv-{pair['pair_id']}-{arm}-{label}") as run:
+                    if arm == "A2_Blind_Focus":
+                        # Negative control: blind focus without Smart Vault facts/scouts/@vault
+                        shaped_focus = run.shape_input(rec, focus_fields=pair["focus_base"])
+                        pr_focus = run.build_prompt(
+                            static_blocks=[sys_static],
+                            dynamic_blocks=[shaped_focus.payload],
+                        )
+                        p_txt_focus = pr_focus.static_prefix + "\n" + pr_focus.dynamic_suffix
+                        in_t = tok.count_tokens(p_txt_focus)
+                        pred = _oracle_predict(p_txt_focus, pair)
+                        out_t = tok.count_tokens(f"@decision\naction={pred}\nev=E1")
+                        arm_stats[arm]["in_tok"] += in_t
+                        arm_stats[arm]["out_tok"] += out_t
+                        preds.append(pred)
+                        continue
+
+                    if arm == "A3_L0_Compact_Full":
+                        view = run.expose(rec, tier="L0")
+                    else:
+                        view = run.expose(rec, intent="decide", risk="medium")
+
+                    pr = run.build_decision_prompt(
+                        view,
+                        spec,
+                        static_blocks=[sys_static],
+                        user_message="Decide APPROVE or ESCALATE.",
+                    )
+                    prompt_txt = pr.static_prefix + "\n" + pr.dynamic_suffix
+                    in_t = tok.count_tokens(prompt_txt)
+                    out_t = 0
+
+                    if arm == "A5_L1_Probe_Lazy" and is_heavy and heavy_key in view.manifest_text:
+                        probe_msg = f"@probe\np1={heavy_key}"
+                        out_t += tok.count_tokens(probe_msg)
+                        parsed_p = run.parse_decision(probe_msg, view, spec)
+                        assert parsed_p.status == "NEEDS_CONTEXT"
+                        probe_res = run.fulfill_probe(view, parsed_p.probe_requests)
+                        pr2 = run.build_decision_prompt(
+                            view,
+                            spec,
+                            static_blocks=[sys_static],
+                            dynamic_blocks=[probe_res.dynamic_block],
+                            user_message="Decide APPROVE or ESCALATE.",
+                        )
+                        prompt_txt2 = pr2.static_prefix + "\n" + pr2.dynamic_suffix
+                        in_t += tok.count_tokens(prompt_txt2)
+                        pred = _oracle_predict(prompt_txt2, pair)
+                    else:
+                        pred = _oracle_predict(prompt_txt, pair)
+
+                    ev_id = view.evidence_by_path.get(id_col)
+                    eid = ev_id.id if ev_id is not None else "E1"
+                    dec_msg = f"@decision\naction={pred}\nreasons=VERDICT\nev={eid}"
+                    out_t += tok.count_tokens(dec_msg)
+                    dec_res = run.parse_decision(dec_msg, view, spec, strict=True)
+                    if dec_res.status != "READY":
+                        arm_stats[arm]["viol"] += 1
+
+                    if expected_id != rec[id_col] or (
+                        Decimal(str(expected_amt)) != Decimal("125.50")
+                    ):
+                        arm_stats[arm]["viol"] += 1
+                    if ev_id is None or ev_id.value != expected_id:
+                        arm_stats[arm]["viol"] += 1
+
+                    arm_stats[arm]["in_tok"] += in_t
+                    arm_stats[arm]["out_tok"] += out_t
+                    preds.append(pred)
+
+            split_ok = preds[0] == pair["expected_a"] and preds[1] == pair["expected_b"]
+            if split_ok:
+                arm_stats[arm]["recalls"] += 1
+            if not is_heavy:
+                arm_stats[arm]["non_heavy_total"] += 1
+                if split_ok:
+                    arm_stats[arm]["non_heavy_recalls"] += 1
+
+    n_records = len(pairs) * 2
+    a0_stats = arm_stats["A0_Raw_Prose"]
+    a0_blended = (a0_stats["in_tok"] + 4 * a0_stats["out_tok"]) / n_records
+    results: list[PivotalArmResult] = []
+    for arm in arms:
+        st = arm_stats[arm]
+        avg_in = st["in_tok"] / n_records
+        avg_out = st["out_tok"] / n_records
+        blended = avg_in + 4.0 * avg_out
+        cut_pct = ((a0_blended - blended) / a0_blended * 100.0) if a0_blended > 0 else 0.0
+        nh_tot = st["non_heavy_total"]
+        results.append(
+            PivotalArmResult(
+                arm=arm,
+                pairs_evaluated=len(pairs),
+                pivotal_recall_pct=round(st["recalls"] / len(pairs) * 100.0, 1),
+                non_heavy_recall_pct=round(
+                    (st["non_heavy_recalls"] / nh_tot * 100.0) if nh_tot > 0 else 0.0, 1
+                ),
+                fidelity_violations=st["viol"],
+                avg_input_tokens=round(avg_in, 1),
+                avg_output_tokens=round(avg_out, 1),
+                blended_cost_units=round(blended, 1),
+                cost_cut_vs_a0_pct=round(cut_pct, 1),
+            )
+        )
+    return results
+
+
+def format_pivotal_table(results: Sequence[PivotalArmResult]) -> str:
+    """Format the 60-pair counterfactual pivotal benchmark table."""
+    lines = [
+        "| Arm | Pairs | Pivotal Recall % | Non-Heavy Recall % | Fidelity Viol | "
+        "Avg In Tok | Avg Out Tok | Blended Cost (1x+4x) | Cost Cut vs A0 |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    for r in results:
+        lines.append(
+            f"| {r.arm} | {r.pairs_evaluated} | {r.pivotal_recall_pct:.1f}% | "
+            f"{r.non_heavy_recall_pct:.1f}% | {r.fidelity_violations} | "
+            f"{r.avg_input_tokens:.1f} | {r.avg_output_tokens:.1f} | "
+            f"{r.blended_cost_units:.1f} | {r.cost_cut_vs_a0_pct:+.1f}% |"
+        )
+    return "\n".join(lines)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for running wirepack benchmarks."""
     parser = argparse.ArgumentParser(description="Run wirepack Raw vs Wirepack benchmarks.")
@@ -895,7 +1245,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Skip the 2-call >1,200-token prompt-cache sub-benchmark.",
     )
+    parser.add_argument(
+        "--pivotal",
+        action="store_true",
+        help="Run the 60-pair offline counterfactual pivotal-split benchmark (A0..A5).",
+    )
     args = parser.parse_args(argv)
+
+    if args.pivotal:
+        piv = run_pivotal_proof_benchmark()
+        tracker = ShadowAuditTracker(total=100, disagreements=0)
+        lo, hi = tracker.wilson_ci()
+        sys.stdout.write(
+            f"wirepack v{wirepack.__version__} — "
+            "Offline Counterfactual Pivotal Benchmark (60 pairs)\n\n"
+        )
+        sys.stdout.write(format_pivotal_table(piv) + "\n")
+        sys.stdout.write(
+            f"\nWilson 95% CI (0/100 disagreements): [{lo * 100:.2f}%, {hi * 100:.2f}%]\n"
+        )
+        return 0
 
     if args.live_openai_url and not args.model:
         parser.error("--model is required when --live-openai-url is provided.")

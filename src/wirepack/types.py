@@ -71,6 +71,7 @@ class PaginationInfo:
     truncated: TriState = "unknown"
     total: int | None = None
     next_token: str | None = None
+    source_key: str | None = None
 
 
 @dataclass(frozen=True)

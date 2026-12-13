@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
@@ -126,6 +126,11 @@ def _as_str_opt(val: Any) -> str | None:
     return None
 
 
+_CONVENTION_ITEMS_KEYS = frozenset(
+    {"items", "results", "data", "records", "rows", "value", "entries", "content"}
+)
+
+
 def _compute_tristate(
     row_count: int | None,
     total: int | None,
@@ -137,8 +142,9 @@ def _compute_tristate(
     if total is not None and row_count is not None:
         if row_count < total:
             return "true"
-        if row_count >= total:
+        if row_count == total:
             return "false"
+        return "unknown"
     if explicit_more is False:
         return "false"
     return "unknown"
@@ -219,6 +225,7 @@ def strip_wire_clutter(
     data: Any,
     *,
     keep_etag: bool = False,
+    items_key: str | None = None,
 ) -> tuple[Any, PaginationInfo]:
     """Remove OData V2/V4 and REST HATEOAS protocol noise while extracting pagination state."""
     if not isinstance(data, dict):
@@ -237,6 +244,7 @@ def strip_wire_clutter(
                 truncated=_compute_tristate(len(rows), total, next_token, None),
                 total=total,
                 next_token=next_token,
+                source_key="results",
             )
             return _strip_node(rows, keep_etag=keep_etag, _seen={id(data), id(d_obj)}), pagination
         # Single entity inside {"d": {...}}
@@ -264,6 +272,7 @@ def strip_wire_clutter(
                 truncated=_compute_tristate(len(rows), total, next_token, None),
                 total=total,
                 next_token=next_token,
+                source_key="value",
             )
             return _strip_node(rows, keep_etag=keep_etag, _seen={id(data)}), pagination
 
@@ -286,13 +295,28 @@ def strip_wire_clutter(
             explicit_more = data[mk]
             break
 
-    # Guess primary list length if root holds a single list alongside pagination metadata
-    list_lens = [len(v) for v in data.values() if isinstance(v, list)]
-    row_count = list_lens[0] if len(list_lens) == 1 else None
+    row_count: int | None = None
+    source_key: str | None = None
+    if items_key is not None:
+        if items_key in data and isinstance(data[items_key], list):
+            source_key = items_key
+            row_count = len(data[items_key])
+    else:
+        list_keys = [k for k, v in data.items() if isinstance(k, str) and isinstance(v, list)]
+        if len(list_keys) == 1:
+            source_key = list_keys[0]
+            row_count = len(data[source_key])
+        elif len(list_keys) >= 2:
+            matches = [k for k in list_keys if k.casefold() in _CONVENTION_ITEMS_KEYS]
+            if len(matches) == 1:
+                source_key = matches[0]
+                row_count = len(data[source_key])
+
     pagination = PaginationInfo(
         truncated=_compute_tristate(row_count, total, next_token, explicit_more),
         total=total,
         next_token=next_token,
+        source_key=source_key,
     )
     return _strip_node(data, keep_etag=keep_etag), pagination
 
@@ -670,6 +694,8 @@ def shape_input(
     shadow: bool = False,
     id_field: IdField | None = None,
     run_id: str | None = None,
+    items_key: str | None = None,
+    pinned_key_map: Mapping[str, str] | None = None,
 ) -> ShapedPayload:
     """Inspect, clean, adaptively encode, and round-trip verify an API payload."""
     # Accept raw JSON strings/bytes or already-parsed Python objects
@@ -747,7 +773,9 @@ def shape_input(
     verification_skipped = False
 
     try:
-        cleaned, pagination = strip_wire_clutter(parsed_input, keep_etag=keep_etag)
+        cleaned, pagination = strip_wire_clutter(
+            parsed_input, keep_etag=keep_etag, items_key=items_key
+        )
         contracts = collect_field_contracts(cleaned)
         payload_shape = (
             "dict"
@@ -888,6 +916,7 @@ def shape_input(
             expected_changed_fields=expected_changed_fields,
             expected_calls=expected_calls,
             cached_read_factor=cached_read_factor,
+            pinned_key_map=pinned_key_map,
         )
         key_map = km.key_map
         reverse_key_map = km.reverse_key_map

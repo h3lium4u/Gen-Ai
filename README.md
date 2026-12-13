@@ -57,7 +57,11 @@ pip install "wirepack[httpx]"
 
 ---
 
-## 5-Line Quickstart
+## 5-Line Quickstarts
+
+### 1. Edit / Delta Mode (`v0.1.x` — Structured Backend Updates)
+
+Shrink wide OData/REST payloads before the LLM sees them and deterministically re-hydrate compact or delta responses back to exact `Decimal`, `Int64`, and leading-zero string contracts:
 
 ```python
 import wirepack
@@ -71,11 +75,43 @@ with wirepack.Run(session_id="cap-sess-101") as run:
     raw_llm_resp = call_my_single_llm(prompt.messages)  # keep your own SDK/auth
     run.record_usage(raw_llm_resp.usage)                # actual provider tokens
     full_backend_json = run.rehydrate(raw_llm_resp.text, shaped)
-
-print(run.report().to_dict())
 ```
 
-Async parity is identical with `async with wirepack.AsyncRun(...) as run:`.
+### 2. Decision Lens Mode (`v0.2.0` — Smart Vault + `@probe` + Decision Compiler)
+
+Cut tokens on read-heavy workflows (`decide`, `recommend`) without losing pivotal signals or leaking sensitive fields:
+
+```python
+import wirepack
+from wirepack import DecisionSpec, DisclosurePolicy, NumRange
+
+policy = DisclosurePolicy(deny_paths=("Customer.SSN", "*.card_token"), max_probe_fields=8)
+spec = DecisionSpec(
+    actions=("APPROVE", "DENY", "ESCALATE"),
+    numbers={"discount_pct": NumRange(0, 25, scale=2)},
+    reasons={"OK": "Order {order_id} approved at {discount_pct}% (returns=${returns.amount.sum})"},
+    required_evidence=("order_id", "returns.amount.sum"),
+)
+
+with wirepack.Run(session_id="lens-101") as run:
+    view = run.expose(payload, intent="decide", risk="medium", policy=policy, now=request_utc, resolver=db_lookup)
+    decision = run.decide_loop(view, spec, call_my_llm, static_blocks=[SYSTEM_PROMPT], policy_text=POLICY, resolver=db_lookup)
+    # decision.status in ("READY", "NEEDS_CONTEXT", "ABSTAIN"); decision.text rendered in <1ms ($0 tokens)
+```
+
+- **Exposure Tiers (`L0` / `L1` / `L2`):** `L0` compacts full payloads (including nested uniform `@subtable` arrays) with zero omissions; `L1` keeps short scalars inline (`scalar_inline_max_tokens=8`), parks heavy strings/arrays in `Run` RAM, emits `Decimal` Derived Facts (tagged `[PARTIAL_PAGE]` when pagination is truncated), and lists a hierarchical `@vault` manifest; `L2` applies strict focus.
+- **`DisclosurePolicy` Security Boundary:** Paths matching `deny_paths` (or outside `allow_paths`) are scrubbed from inline views, derived facts, scouts, `@vault` manifests/previews, templates, and `@probe` lookups.
+- **Scouts, `AffinityStore` & `ShadowAuditTracker`:** Schema-agnostic scouts (`ErrorEnvelope`, `MinorityFlag <= 15%`, `Median/MAD`, `NullDensity`, BM25 policy linker, plus `CrossFieldRatioScout`/`ThresholdScout`/`SequenceScout`) promote risky parked fields; caller-owned `AffinityStore` learns EMA (`0.95/0.05`) promotions without globals; `ShadowAuditTracker` monitors `L1` vs `L0` drift with exact 95% Wilson confidence intervals.
+- **Async Parity:** Use `async with wirepack.AsyncRun(...) as run:` (`await run.decide_loop(...)`).
+
+---
+
+## `v0.2.0` Schema, Cache & Pagination Highlights
+
+- **Append-Only Key Pinning (`pinned_key_map` / `OutputKeyMap.snapshot()`):** Preserves existing `k1..kN` aliases across schema drift (`AA_NewField`, `ZZ_Custom*`), reserves retired slots, and keeps `KEYMAP:` prefix-cache-stable.
+- **Precision Cache-Break Linter (`lint_static_blocks`):** Flags `datetime.date`-validated bare `YYYY-MM-DD` dates (`STATIC_CURRENT_DATE` vs `STATIC_DATE`), ignores inline/fenced code UUIDs and RFC placeholder UUIDs, and supports `lint_ignore` / `allow_patterns`.
+- **Nested Sieve Paths (`sieve.py`):** Supports dotted dict paths and non-negative ASCII list indices (`"Items.0.Qty"`) with literal-key priority (`"@odata.type"`, `"a.b"`) across `filter_where`, `top_k`, and `group_summary`.
+- **Honest Multi-List REST Pagination (`items_key` / `PaginationInfo.source_key`):** Resolves convention list keys (`items`, `results`, `data`, `records`, `rows`, `value`, `entries`, `content`) when unambiguous and preserves `truncated="unknown"` when ambiguous or `row_count > total`.
 
 ---
 
@@ -141,6 +177,19 @@ Run against any OpenAI-compatible endpoint (local Ollama, Groq, or OpenAI):
 wirepack bench --live-openai-url http://localhost:11434/v1 --model llama3.1:8b
 ```
 
+### 5. Offline Deterministic Counterfactual Proof Harness (`wirepack bench --pivotal`)
+
+Measured offline via `uv run wirepack bench --pivotal` across **60 paired counterfactual cases** (`120` records covering E-commerce Refunds, ERP Order Exceptions, and Support Triage) with a strict non-cheating oracle evaluating only the actual prompt bytes visible per arm:
+
+| Arm | Pairs | Pivotal Recall % | Non-Heavy Recall % | Fidelity Viol | Avg In Tok | Avg Out Tok | Blended Cost (1x+4x) | Cost Cut vs A0 |
+|---|---|---|---|---|---|---|---|---|
+| `A0_Raw_Prose` | 60 | 100.0% | 100.0% | 0 | 838.2 | 76.0 | 1142.2 | +0.0% |
+| `A1_Raw_Decision` | 60 | 100.0% | 100.0% | 0 | 933.6 | 12.0 | 981.6 | +14.1% |
+| `A2_Blind_Focus` *(neg. control)* | 60 | 0.0% | 0.0% | 0 | 27.0 | 8.0 | 59.0 | +94.8% |
+| `A3_L0_Compact_Full` | 60 | 100.0% | 100.0% | 0 | 451.5 | 12.0 | 499.5 | +56.3% |
+| `A4_L1_Vault_1Call` | 60 | 75.0% | 100.0% | 0 | 240.5 | 12.0 | 288.5 | +74.7% |
+| `A5_L1_Probe_Lazy` | 60 | 100.0% | 100.0% | 0 | 309.0 | 14.0 | 365.0 | +68.0% |
+
 ---
 
 ## CLI Utilities
@@ -148,6 +197,9 @@ wirepack bench --live-openai-url http://localhost:11434/v1 --model llama3.1:8b
 ```bash
 # Run offline benchmark
 wirepack bench
+
+# Run offline 60-pair counterfactual pivotal-split benchmark (v0.2.0 Lens)
+wirepack bench --pivotal
 
 # Inspect compiled SAP CAP CSN JSON entities and Edm.* type mappings
 wirepack inspect-csn path/to/csn.json --entity OrderService.Orders

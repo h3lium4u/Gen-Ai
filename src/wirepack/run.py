@@ -9,7 +9,8 @@ import json
 import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from datetime import datetime
 from typing import Any, Literal, TypeVar, cast
 
 from wirepack.cache.prefix import assemble_prompt
@@ -21,6 +22,15 @@ from wirepack.codec.output import (
     UnknownKeyPolicy,
 )
 from wirepack.codec.output import rehydrate_detailed as _codec_rehydrate_detailed
+from wirepack.decision import (
+    DecisionResult,
+    DecisionSpec,
+    ProbeResult,
+)
+from wirepack.decision import build_decision_prompt as _dec_build_prompt
+from wirepack.decision import build_explanation_prompt as _dec_build_explanation
+from wirepack.decision import fulfill_probe as _dec_fulfill_probe
+from wirepack.decision import parse_decision as _dec_parse
 from wirepack.metrics import (
     DedupSummary,
     EstimatedSavings,
@@ -28,6 +38,7 @@ from wirepack.metrics import (
     ProviderUsageSummary,
     RunReport,
 )
+from wirepack.scouts import AffinityStore, run_scouts, schema_fingerprint
 from wirepack.types import (
     DEFAULT_MAX_VERIFY_BYTES,
     BudgetExceededError,
@@ -40,6 +51,14 @@ from wirepack.types import (
     ShapedPayload,
     Tokenizer,
     UsageRecord,
+)
+from wirepack.vault import (
+    DisclosurePolicy,
+    IntentKind,
+    RiskKind,
+    TierKind,
+    VaultView,
+    plan_exposure,
 )
 
 F = TypeVar("F", bound=Callable[..., Any])
@@ -199,6 +218,7 @@ class _RunState:
         self._read_cache: dict[str, Any] = {}
         self._shadow_seen_reads: set[str] = set()
         self._parked_shapes: list[ShapedPayload] = []
+        self._parked_views: list[VaultView] = []
 
         self._turns = 0
         self._tool_calls = 0
@@ -238,6 +258,9 @@ class _RunState:
             for sp in self._parked_shapes:
                 sp.parked_fields = None
             self._parked_shapes.clear()
+            for vw in self._parked_views:
+                vw.parked_paths.clear()
+            self._parked_views.clear()
             self._closed = True
 
     def _check_tool_cap_locked(self) -> None:
@@ -272,6 +295,8 @@ class _RunState:
         min_table_rows: int = 3,
         max_verify_bytes: int | None = None,
         id_field: IdField | None = None,
+        items_key: str | None = None,
+        pinned_key_map: Mapping[str, str] | None = None,
     ) -> ShapedPayload:
         t0 = time.perf_counter()
         cap_bytes = max_verify_bytes if max_verify_bytes is not None else self.max_verify_bytes
@@ -295,6 +320,8 @@ class _RunState:
             shadow=self.shadow,
             id_field=id_field,
             run_id=self.run_id,
+            items_key=items_key,
+            pinned_key_map=pinned_key_map,
         )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -340,6 +367,8 @@ class _RunState:
         dynamic_blocks: Sequence[Any] = (),
         provider: ProviderKind = "generic",
         lint: bool = True,
+        lint_ignore: Collection[str] | None = None,
+        allow_patterns: Sequence[str] = (),
         shaped: ShapedPayload | None = None,
         format_hint: str | None = None,
         hint_placement: Literal["dynamic", "static"] = "dynamic",
@@ -351,6 +380,8 @@ class _RunState:
             provider=provider,
             tokenizer=self.tokenizer,
             lint=lint,
+            lint_ignore=lint_ignore,
+            allow_patterns=allow_patterns,
             shaped=shaped,
             format_hint=format_hint,
             hint_placement=hint_placement,
@@ -569,6 +600,272 @@ class _RunState:
 
         return cast(F, _sync_write)
 
+    def expose(
+        self,
+        data: Any,
+        *,
+        intent: IntentKind = "decide",
+        risk: RiskKind = "medium",
+        tier: TierKind | None = None,
+        focus_fields: Sequence[str] = (),
+        must_see: Sequence[str] = (),
+        policy: DisclosurePolicy | None = None,
+        scalar_inline_max_tokens: int = 8,
+        max_manifest_entries: int = 64,
+        preview_chars: int = 48,
+        now: datetime | None = None,
+        derive: Mapping[str, Callable[[Any], Any]] | None = None,
+        gate: Callable[[Any], Any] | None = None,
+        baseline: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
+        policy_text: str = "",
+        user_message: str = "",
+        field_docs: Mapping[str, str] | None = None,
+        reveal_when: Mapping[str, Callable[[Any], bool]] | None = None,
+        max_promoted_flags: int = 5,
+        affinity_store: AffinityStore | None = None,
+        keep_etag: bool = False,
+        items_key: str | None = None,
+        id_field: IdField | None = None,
+        max_verify_bytes: int | None = None,
+        resolver: Callable[[str], Any] | None = None,
+    ) -> VaultView:
+        t0 = time.perf_counter()
+        pol = policy or DisclosurePolicy()
+        cap_bytes = max_verify_bytes if max_verify_bytes is not None else self.max_verify_bytes
+
+        fp = ""
+        promoted_all: list[str] = []
+        seen_promo: set[str] = set()
+        scout_notes: list[str] = []
+        if isinstance(data, (dict, list)):
+            try:
+                fp = schema_fingerprint(data)
+                scout_rep = run_scouts(
+                    data,
+                    policy=pol,
+                    baseline=baseline,
+                    policy_text=policy_text,
+                    user_message=user_message,
+                    field_docs=field_docs,
+                    reveal_when=reveal_when,
+                    max_promoted_flags=max_promoted_flags,
+                )
+                scout_notes.extend(scout_rep.warnings)
+                for p in scout_rep.promoted_paths:
+                    if p not in seen_promo:
+                        seen_promo.add(p)
+                        promoted_all.append(p)
+                if affinity_store is not None:
+                    aff_paths = affinity_store.get_promoted(
+                        fp,
+                        limit=max_promoted_flags,
+                        policy=pol,
+                    )
+                    for p in aff_paths:
+                        if p not in seen_promo:
+                            seen_promo.add(p)
+                            promoted_all.append(p)
+            except Exception:
+                # Cycle or uninspectable container will be handled fail-open by plan_exposure
+                fp = ""
+
+        view = plan_exposure(
+            data,
+            intent=intent,
+            risk=risk,
+            tier=tier,
+            focus_fields=focus_fields,
+            must_see=must_see,
+            promoted_paths=promoted_all,
+            policy=pol,
+            scalar_inline_max_tokens=scalar_inline_max_tokens,
+            max_manifest_entries=max_manifest_entries,
+            preview_chars=preview_chars,
+            now=now,
+            derive=derive,
+            gate=gate,
+            keep_etag=keep_etag,
+            items_key=items_key,
+            id_field=id_field,
+            max_verify_bytes=cap_bytes,
+            resolver=resolver,
+            schema_fingerprint=fp,
+        )
+        if scout_notes:
+            view.warnings = tuple(list(view.warnings) + scout_notes)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        try:
+            raw_text = data if isinstance(data, str) else serialize_json(data)
+        except Exception:
+            raw_text = str(data)
+        raw_tok = self.tokenizer.count_tokens(raw_text)
+        exposed_text = "\n".join(
+            part for part in (view.inline_text, view.facts_text, view.manifest_text) if part
+        )
+        shaped_tok = self.tokenizer.count_tokens(exposed_text)
+
+        with self._lock:
+            self._codec_ms += elapsed_ms
+            self._raw_in_tok += raw_tok
+            self._shaped_in_tok += shaped_tok
+            if view.fallback_used:
+                self._fallback_count += 1
+            if "verification_skipped" in view.notes:
+                self._verification_skipped_count += 1
+            if view.parked_paths:
+                self._parked_views.append(view)
+        return view
+
+    def build_decision_prompt(
+        self,
+        view: VaultView,
+        spec: DecisionSpec,
+        *,
+        static_blocks: Sequence[Any] = (),
+        dynamic_blocks: Sequence[Any] = (),
+        provider: ProviderKind = "generic",
+        lint: bool = True,
+        lint_ignore: Collection[str] | None = None,
+        allow_patterns: Sequence[str] = (),
+        policy_text: str = "",
+        user_message: str = "",
+    ) -> PromptResult:
+        t0 = time.perf_counter()
+        result = _dec_build_prompt(
+            view,
+            spec,
+            static_blocks=static_blocks,
+            dynamic_blocks=dynamic_blocks,
+            provider=provider,
+            tokenizer=self.tokenizer,
+            lint=lint,
+            lint_ignore=lint_ignore,
+            allow_patterns=allow_patterns,
+            policy_text=policy_text,
+            user_message=user_message,
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        with self._lock:
+            self._codec_ms += elapsed_ms
+            self._prefix_hash = result.prefix_hash
+            self._static_prefix_ratio = result.static_prefix_ratio
+            self._cache_warnings.extend(result.warnings)
+        return result
+
+    def build_explanation_prompt(
+        self,
+        view: VaultView,
+        decision: DecisionResult,
+        *,
+        static_blocks: Sequence[Any] = (),
+        spec: DecisionSpec | None = None,
+        policy_text: str = "",
+        provider: ProviderKind = "generic",
+        lint: bool = True,
+        lint_ignore: Collection[str] | None = None,
+        allow_patterns: Sequence[str] = (),
+        user_message: str = "Explain this decision concisely citing the verified evidence IDs.",
+    ) -> PromptResult:
+        t0 = time.perf_counter()
+        result = _dec_build_explanation(
+            view,
+            decision,
+            static_blocks=static_blocks,
+            spec=spec,
+            policy_text=policy_text,
+            provider=provider,
+            tokenizer=self.tokenizer,
+            lint=lint,
+            lint_ignore=lint_ignore,
+            allow_patterns=allow_patterns,
+            user_message=user_message,
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        with self._lock:
+            self._codec_ms += elapsed_ms
+            self._prefix_hash = result.prefix_hash
+            self._static_prefix_ratio = result.static_prefix_ratio
+            self._cache_warnings.extend(result.warnings)
+        return result
+
+    def fulfill_probe(
+        self,
+        view: VaultView,
+        probe_requests: Any,
+        *,
+        policy: DisclosurePolicy | None = None,
+        resolver: Callable[[str], Any] | None = None,
+        max_probe_rounds: int = 1,
+        strict: bool = False,
+    ) -> ProbeResult:
+        t0 = time.perf_counter()
+        res = _dec_fulfill_probe(
+            view,
+            probe_requests,
+            policy=policy,
+            resolver=resolver,
+            max_probe_rounds=max_probe_rounds,
+            strict=strict,
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        with self._lock:
+            self._codec_ms += elapsed_ms
+            if res.fallback_used:
+                self._fallback_count += 1
+        return res
+
+    def parse_decision(
+        self,
+        llm_output: Any,
+        view: VaultView,
+        spec: DecisionSpec,
+        *,
+        strict: bool = False,
+        affinity_store: AffinityStore | None = None,
+    ) -> DecisionResult:
+        t0 = time.perf_counter()
+        res = _dec_parse(llm_output, view, spec, strict=strict)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        raw_out_str = (
+            llm_output
+            if isinstance(llm_output, str)
+            else serialize_json(llm_output)
+            if isinstance(llm_output, (dict, list))
+            else str(llm_output)
+        )
+        shaped_out_tok = self.tokenizer.count_tokens(raw_out_str)
+        rendered_tok = self.tokenizer.count_tokens(res.text or raw_out_str)
+
+        with self._lock:
+            self._codec_ms += elapsed_ms
+            if res.fallback_used:
+                self._fallback_count += 1
+            else:
+                self._shaped_out_tok += shaped_out_tok
+                self._raw_out_tok += max(rendered_tok, shaped_out_tok)
+
+        if (
+            affinity_store is not None
+            and view.schema_fingerprint
+            and res.status == "READY"
+            and res.evidence_verified
+        ):
+            cited_paths = [
+                view.evidence_by_id[eid].path
+                for eid in res.ev
+                if eid in view.evidence_by_id
+            ]
+            cited_paths.extend(view.probed_paths)
+            affinity_store.record_outcome(
+                view.schema_fingerprint,
+                cited_paths,
+                all_paths=list(view.ledger.visible.keys()) + list(view.ledger.parked),
+                policy=view.policy,
+            )
+        return res
+
     def report(self) -> RunReport:
         with self._lock:
             return RunReport(
@@ -670,6 +967,8 @@ class _BaseRun:
         min_table_rows: int = 3,
         max_verify_bytes: int | None = None,
         id_field: IdField | None = None,
+        items_key: str | None = None,
+        pinned_key_map: Mapping[str, str] | None = None,
     ) -> ShapedPayload:
         return self._state.shape_input(
             data,
@@ -689,6 +988,8 @@ class _BaseRun:
             min_table_rows=min_table_rows,
             max_verify_bytes=max_verify_bytes,
             id_field=id_field,
+            items_key=items_key,
+            pinned_key_map=pinned_key_map,
         )
 
     def build_prompt(
@@ -698,6 +999,8 @@ class _BaseRun:
         dynamic_blocks: Sequence[Any] = (),
         provider: ProviderKind = "generic",
         lint: bool = True,
+        lint_ignore: Collection[str] | None = None,
+        allow_patterns: Sequence[str] = (),
         shaped: ShapedPayload | None = None,
         format_hint: str | None = None,
         hint_placement: Literal["dynamic", "static"] = "dynamic",
@@ -707,6 +1010,8 @@ class _BaseRun:
             dynamic_blocks=dynamic_blocks,
             provider=provider,
             lint=lint,
+            lint_ignore=lint_ignore,
+            allow_patterns=allow_patterns,
             shaped=shaped,
             format_hint=format_hint,
             hint_placement=hint_placement,
@@ -762,6 +1067,153 @@ class _BaseRun:
     def wrap_write(self, fn: F, *, name: str | None = None) -> F:
         return self._state.wrap_write(fn, name=name)
 
+    def expose(
+        self,
+        data: Any,
+        *,
+        intent: IntentKind = "decide",
+        risk: RiskKind = "medium",
+        tier: TierKind | None = None,
+        focus_fields: Sequence[str] = (),
+        must_see: Sequence[str] = (),
+        policy: DisclosurePolicy | None = None,
+        scalar_inline_max_tokens: int = 8,
+        max_manifest_entries: int = 64,
+        preview_chars: int = 48,
+        now: datetime | None = None,
+        derive: Mapping[str, Callable[[Any], Any]] | None = None,
+        gate: Callable[[Any], Any] | None = None,
+        baseline: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
+        policy_text: str = "",
+        user_message: str = "",
+        field_docs: Mapping[str, str] | None = None,
+        reveal_when: Mapping[str, Callable[[Any], bool]] | None = None,
+        max_promoted_flags: int = 5,
+        affinity_store: AffinityStore | None = None,
+        keep_etag: bool = False,
+        items_key: str | None = None,
+        id_field: IdField | None = None,
+        max_verify_bytes: int | None = None,
+        resolver: Callable[[str], Any] | None = None,
+    ) -> VaultView:
+        return self._state.expose(
+            data,
+            intent=intent,
+            risk=risk,
+            tier=tier,
+            focus_fields=focus_fields,
+            must_see=must_see,
+            policy=policy,
+            scalar_inline_max_tokens=scalar_inline_max_tokens,
+            max_manifest_entries=max_manifest_entries,
+            preview_chars=preview_chars,
+            now=now,
+            derive=derive,
+            gate=gate,
+            baseline=baseline,
+            policy_text=policy_text,
+            user_message=user_message,
+            field_docs=field_docs,
+            reveal_when=reveal_when,
+            max_promoted_flags=max_promoted_flags,
+            affinity_store=affinity_store,
+            keep_etag=keep_etag,
+            items_key=items_key,
+            id_field=id_field,
+            max_verify_bytes=max_verify_bytes,
+            resolver=resolver,
+        )
+
+    def build_decision_prompt(
+        self,
+        view: VaultView,
+        spec: DecisionSpec,
+        *,
+        static_blocks: Sequence[Any] = (),
+        dynamic_blocks: Sequence[Any] = (),
+        provider: ProviderKind = "generic",
+        lint: bool = True,
+        lint_ignore: Collection[str] | None = None,
+        allow_patterns: Sequence[str] = (),
+        policy_text: str = "",
+        user_message: str = "",
+    ) -> PromptResult:
+        return self._state.build_decision_prompt(
+            view,
+            spec,
+            static_blocks=static_blocks,
+            dynamic_blocks=dynamic_blocks,
+            provider=provider,
+            lint=lint,
+            lint_ignore=lint_ignore,
+            allow_patterns=allow_patterns,
+            policy_text=policy_text,
+            user_message=user_message,
+        )
+
+    def build_explanation_prompt(
+        self,
+        view: VaultView,
+        decision: DecisionResult,
+        *,
+        static_blocks: Sequence[Any] = (),
+        spec: DecisionSpec | None = None,
+        policy_text: str = "",
+        provider: ProviderKind = "generic",
+        lint: bool = True,
+        lint_ignore: Collection[str] | None = None,
+        allow_patterns: Sequence[str] = (),
+        user_message: str = "Explain this decision concisely citing the verified evidence IDs.",
+    ) -> PromptResult:
+        return self._state.build_explanation_prompt(
+            view,
+            decision,
+            static_blocks=static_blocks,
+            spec=spec,
+            policy_text=policy_text,
+            provider=provider,
+            lint=lint,
+            lint_ignore=lint_ignore,
+            allow_patterns=allow_patterns,
+            user_message=user_message,
+        )
+
+    def fulfill_probe(
+        self,
+        view: VaultView,
+        probe_requests: Any,
+        *,
+        policy: DisclosurePolicy | None = None,
+        resolver: Callable[[str], Any] | None = None,
+        max_probe_rounds: int = 1,
+        strict: bool = False,
+    ) -> ProbeResult:
+        return self._state.fulfill_probe(
+            view,
+            probe_requests,
+            policy=policy,
+            resolver=resolver,
+            max_probe_rounds=max_probe_rounds,
+            strict=strict,
+        )
+
+    def parse_decision(
+        self,
+        llm_output: Any,
+        view: VaultView,
+        spec: DecisionSpec,
+        *,
+        strict: bool = False,
+        affinity_store: AffinityStore | None = None,
+    ) -> DecisionResult:
+        return self._state.parse_decision(
+            llm_output,
+            view,
+            spec,
+            strict=strict,
+            affinity_store=affinity_store,
+        )
+
     def report(self) -> RunReport:
         return self._state.report()
 
@@ -778,6 +1230,72 @@ class Run(_BaseRun):
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
 
+    def decide_loop(
+        self,
+        view: VaultView,
+        spec: DecisionSpec,
+        call_llm: Callable[[PromptResult], Any],
+        *,
+        static_blocks: Sequence[Any] = (),
+        policy_text: str = "",
+        user_message: str = "",
+        provider: ProviderKind = "generic",
+        lint: bool = True,
+        lint_ignore: Collection[str] | None = None,
+        allow_patterns: Sequence[str] = (),
+        resolver: Callable[[str], Any] | None = None,
+        strict: bool = False,
+        affinity_store: AffinityStore | None = None,
+    ) -> DecisionResult:
+        """Execute bounded 1-round @probe -> @decision loop synchronously inside this Run."""
+        if view.gate_short_circuit:
+            return self.parse_decision("", view, spec, strict=strict, affinity_store=affinity_store)
+
+        dyn_extra: list[Any] = []
+        max_attempts = max(1, spec.max_probe_rounds + 1)
+        for _ in range(max_attempts):
+            self.record_turn()
+            prompt = self.build_decision_prompt(
+                view,
+                spec,
+                static_blocks=static_blocks,
+                dynamic_blocks=dyn_extra,
+                provider=provider,
+                lint=lint,
+                lint_ignore=lint_ignore,
+                allow_patterns=allow_patterns,
+                policy_text=policy_text,
+                user_message=user_message,
+            )
+            raw_resp = call_llm(prompt)
+            result = self.parse_decision(
+                raw_resp, view, spec, strict=strict, affinity_store=affinity_store
+            )
+            if result.status != "NEEDS_CONTEXT":
+                return result
+            if result.widen_all:
+                return result
+            probe_res = self.fulfill_probe(
+                view,
+                result.probe_requests,
+                policy=view.policy,
+                resolver=resolver,
+                max_probe_rounds=spec.max_probe_rounds,
+                strict=strict,
+            )
+            if probe_res.dynamic_block:
+                dyn_extra.append(probe_res.dynamic_block)
+            elif probe_res.fallback_reason == "max_probe_rounds_exceeded":
+                return DecisionResult(
+                    status="ABSTAIN",
+                    probe_requests=result.probe_requests,
+                    abstain_reasons=("max_probe_rounds_exceeded",),
+                )
+        return DecisionResult(
+            status="ABSTAIN",
+            abstain_reasons=("max_probe_rounds_exceeded",),
+        )
+
 
 class AsyncRun(_BaseRun):
     """Asynchronous explicit-scope Run context manager with full sync/async parity."""
@@ -787,3 +1305,74 @@ class AsyncRun(_BaseRun):
 
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
+
+    async def decide_loop(
+        self,
+        view: VaultView,
+        spec: DecisionSpec,
+        call_llm: Callable[[PromptResult], Awaitable[Any] | Any],
+        *,
+        static_blocks: Sequence[Any] = (),
+        policy_text: str = "",
+        user_message: str = "",
+        provider: ProviderKind = "generic",
+        lint: bool = True,
+        lint_ignore: Collection[str] | None = None,
+        allow_patterns: Sequence[str] = (),
+        resolver: Callable[[str], Any] | None = None,
+        strict: bool = False,
+        affinity_store: AffinityStore | None = None,
+    ) -> DecisionResult:
+        """Execute bounded 1-round @probe -> @decision loop asynchronously inside this AsyncRun."""
+        if view.gate_short_circuit:
+            return self.parse_decision("", view, spec, strict=strict, affinity_store=affinity_store)
+
+        dyn_extra: list[Any] = []
+        max_attempts = max(1, spec.max_probe_rounds + 1)
+        for _ in range(max_attempts):
+            self.record_turn()
+            prompt = self.build_decision_prompt(
+                view,
+                spec,
+                static_blocks=static_blocks,
+                dynamic_blocks=dyn_extra,
+                provider=provider,
+                lint=lint,
+                lint_ignore=lint_ignore,
+                allow_patterns=allow_patterns,
+                policy_text=policy_text,
+                user_message=user_message,
+            )
+            maybe_awaitable = call_llm(prompt)
+            raw_resp = (
+                await maybe_awaitable
+                if inspect.isawaitable(maybe_awaitable)
+                else maybe_awaitable
+            )
+            result = self.parse_decision(
+                raw_resp, view, spec, strict=strict, affinity_store=affinity_store
+            )
+            if result.status != "NEEDS_CONTEXT":
+                return result
+            if result.widen_all:
+                return result
+            probe_res = self.fulfill_probe(
+                view,
+                result.probe_requests,
+                policy=view.policy,
+                resolver=resolver,
+                max_probe_rounds=spec.max_probe_rounds,
+                strict=strict,
+            )
+            if probe_res.dynamic_block:
+                dyn_extra.append(probe_res.dynamic_block)
+            elif probe_res.fallback_reason == "max_probe_rounds_exceeded":
+                return DecisionResult(
+                    status="ABSTAIN",
+                    probe_requests=result.probe_requests,
+                    abstain_reasons=("max_probe_rounds_exceeded",),
+                )
+        return DecisionResult(
+            status="ABSTAIN",
+            abstain_reasons=("max_probe_rounds_exceeded",),
+        )

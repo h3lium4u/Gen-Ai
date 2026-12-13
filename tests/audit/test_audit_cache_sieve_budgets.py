@@ -16,10 +16,6 @@ from wirepack.sieve import filter_where, group_summary, project_fields, top_k
 from wirepack.types import BudgetExceededError, DefaultCharTokenizer
 
 
-@pytest.mark.xfail(
-    reason="Deferred to v0.2.0 (P3-1: sieve.filter_where nested dot-paths)",
-    strict=True,
-)
 def test_sieve_edge_cases_missing_none_decimal_vs_str_dot_paths_empty() -> None:
     """Sieve with missing keys, None, Decimal vs numeric str, dot-paths, and empty list."""
     assert filter_where([], where={"a": 1}) == []
@@ -47,16 +43,11 @@ def test_sieve_edge_cases_missing_none_decimal_vs_str_dot_paths_empty() -> None:
     )
 
 
-@pytest.mark.xfail(
-    reason="Deferred to v0.2.0 (P2-3: lint_static_blocks bare YYYY-MM-DD dates)",
-    strict=True,
-)
 def test_prompt_cache_linter_false_negatives_and_false_positives() -> None:
-    """Check cache linter for bare YYYY-MM-DD dates (false neg) & doc examples (false pos)."""
-    # False negative check: bare date 2026-12-12 without time, or incremental counter/request text
+    """Check cache linter for bare YYYY-MM-DD dates & doc examples."""
+    # Bare date 2026-12-12 without time triggers STATIC_CURRENT_DATE / STATIC_DATE
     w_date = lint_static_blocks(["Current date: 2026-12-12, request #42"])
-    # Document whether bare YYYY-MM-DD triggers a warning
-    assert any(w.code == "STATIC_DATE" for w in w_date), (
+    assert any(w.code in ("STATIC_DATE", "STATIC_CURRENT_DATE") for w in w_date), (
         f"GAP: Bare date 2026-12-12 in static_blocks was not flagged: {w_date}"
     )
 

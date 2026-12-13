@@ -46,6 +46,10 @@ class OutputKeyMap:
     estimated_savings_chars: int = 0
     legend_chars: int = 0
 
+    def snapshot(self) -> dict[str, str]:
+        """Return a copy of the forward key map suitable for append-only pinning."""
+        return dict(self.key_map)
+
 
 @dataclass(frozen=True)
 class RehydrateResult:
@@ -106,6 +110,8 @@ def build_key_map(
     expected_changed_fields: int | None = None,
     expected_calls: int = 1,
     cached_read_factor: float = 1.0,
+    previous: Mapping[str, str] | None = None,
+    pinned_key_map: Mapping[str, str] | None = None,
 ) -> OutputKeyMap:
     """Build deterministic alphabetically sorted short keys with a break-even guard."""
     keys = _extract_keys_any(schema_or_sample)
@@ -113,18 +119,48 @@ def build_key_map(
         return OutputKeyMap()
 
     existing_keys = set(keys)
+    pinned = previous if previous is not None else pinned_key_map
     candidate_map: dict[str, str] = {}
-    alias_idx = 1
 
-    for orig in keys:
-        while True:
-            alias = f"k{alias_idx}"
-            alias_idx += 1
-            if alias not in existing_keys:
-                break
-        # Only shorten keys that are actually longer than their alias
-        if len(orig) > len(alias):
+    if pinned:
+        reserved_nums: set[int] = set()
+        used_aliases: set[str] = set()
+        pinned_kept: list[tuple[int, str, str]] = []
+        for orig, alias in pinned.items():
+            if not _ALIAS_KEY_RE.fullmatch(alias):
+                continue
+            num = int(alias[1:])
+            reserved_nums.add(num)
+            used_aliases.add(alias)
+            if orig in existing_keys and alias not in existing_keys and len(orig) > len(alias):
+                pinned_kept.append((num, orig, alias))
+        pinned_kept.sort(key=lambda item: item[0])
+        for _, orig, alias in pinned_kept:
             candidate_map[orig] = alias
+
+        alias_idx = (max(reserved_nums) + 1) if reserved_nums else 1
+        for orig in keys:
+            if orig in pinned:
+                continue
+            while True:
+                alias = f"k{alias_idx}"
+                alias_idx += 1
+                if alias not in existing_keys and alias not in used_aliases:
+                    break
+            used_aliases.add(alias)
+            if len(orig) > len(alias):
+                candidate_map[orig] = alias
+    else:
+        alias_idx = 1
+        for orig in keys:
+            while True:
+                alias = f"k{alias_idx}"
+                alias_idx += 1
+                if alias not in existing_keys:
+                    break
+            # Only shorten keys that are actually longer than their alias
+            if len(orig) > len(alias):
+                candidate_map[orig] = alias
 
     if not candidate_map:
         return OutputKeyMap(skipped_by_breakeven=True)

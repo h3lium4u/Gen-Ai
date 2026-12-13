@@ -6,6 +6,35 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from decimal import Decimal
 from typing import Any
 
+_MISSING = object()
+
+
+def _resolve_path(row: Mapping[str, Any], path: str) -> Any:
+    """Resolve field via exact key first, then dotted nested dict / ASCII list index."""
+    if path in row:
+        return row[path]
+    if "." not in path:
+        return _MISSING
+    cur: Any = row
+    for part in path.split("."):
+        if isinstance(cur, Mapping):
+            if part in cur:
+                cur = cur[part]
+            else:
+                return _MISSING
+        elif isinstance(cur, Sequence) and not isinstance(cur, (str, bytes, bytearray)):
+            if part.isascii() and part.isdigit():
+                idx = int(part)
+                if 0 <= idx < len(cur):
+                    cur = cur[idx]
+                else:
+                    return _MISSING
+            else:
+                return _MISSING
+        else:
+            return _MISSING
+    return cur
+
 
 def filter_where(
     rows: Iterable[Mapping[str, Any]],
@@ -31,9 +60,9 @@ def filter_where(
 
 def _matches_where(row: Mapping[str, Any], where: Mapping[str, Any]) -> bool:
     for field_name, cond in where.items():
-        if field_name not in row:
+        actual = _resolve_path(row, field_name)
+        if actual is _MISSING:
             return False
-        actual = row[field_name]
         if isinstance(cond, tuple) and len(cond) == 2 and isinstance(cond[0], str):
             op, expected = cond
             if not _eval_op(actual, op, expected):
@@ -80,8 +109,10 @@ def top_k(
         field_name = key
 
         def _by_field(row: Mapping[str, Any]) -> tuple[bool, Any]:
-            val = row.get(field_name)
-            return (val is None, val if val is not None else "")
+            val = _resolve_path(row, field_name)
+            is_empty = val is _MISSING or val is None
+            first_key = (not is_empty) if reverse else is_empty
+            return (first_key, "" if is_empty else val)
 
         key_fn = _by_field
     else:
@@ -122,7 +153,10 @@ def group_summary(
     buckets: dict[tuple[Any, ...], list[Mapping[str, Any]]] = {}
 
     for row in rows:
-        gkey = tuple(row.get(f) for f in group_fields)
+        gkey = tuple(
+            None if (v := _resolve_path(row, f)) is _MISSING else v
+            for f in group_fields
+        )
         buckets.setdefault(gkey, []).append(row)
 
     aggs = aggregations or {}
@@ -134,9 +168,18 @@ def group_summary(
         record["_count"] = len(items)
         for out_col, (op, src_col) in aggs.items():
             if op == "count":
-                record[out_col] = sum(1 for r in items if r.get(src_col) is not None)
+                record[out_col] = sum(
+                    1
+                    for r in items
+                    if (v := _resolve_path(r, src_col)) is not _MISSING and v is not None
+                )
                 continue
-            vals = [d for r in items if (d := _to_decimal(r.get(src_col))) is not None]
+            vals = [
+                d
+                for r in items
+                if (raw_v := _resolve_path(r, src_col)) is not _MISSING
+                and (d := _to_decimal(raw_v)) is not None
+            ]
             if not vals:
                 record[out_col] = None
                 continue
